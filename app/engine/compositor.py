@@ -135,7 +135,7 @@ class MasterCompositor:
             "-hide_banner",
             "-loglevel", "warning",
             "-progress", "pipe:1",
-            "-fflags", "+genpts+discardcorrupt",
+            "-fflags", "+genpts+discardcorrupt+igndts",
             "-thread_queue_size", "1024",
             "-i", udp_in,
         ]
@@ -150,7 +150,7 @@ class MasterCompositor:
             fonts_escaped = str(Path(settings.fonts_dir).resolve()).replace("\\", "/").replace(":", "\\:")
             filter_parts = [
                 f"[0:v]fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p[base]"
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p,setpts=N/({fps}*TB)[base]"
             ]
             last_label = "base"
             for idx, ov in enumerate(valid_overlays, start=1):
@@ -218,10 +218,13 @@ class MasterCompositor:
             else:
                 filter_parts.append(f"[{last_label}]null[vout]")
 
+            # Rebuild monotonic audio timestamps so source swaps never produce backward AAC queues
+            filter_parts.append("[0:a]aresample=48000,asetpts=N/SR/TB[aout]")
+
             cmd += [
                 "-filter_complex", ";".join(filter_parts),
                 "-map", "[vout]",
-                "-map", "0:a:0?",
+                "-map", "[aout]",
                 "-c:v", "libx264",
                 "-preset", preset,
                 "-tune", "zerolatency",

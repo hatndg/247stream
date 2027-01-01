@@ -304,14 +304,14 @@ class PlayoutScheduler:
                     current_source=fallback_path or "lavfi:smptehdbars",
                     current_rundown_id=None,
                     started_at_ts=time.time(),
-                    expected_duration_ms=10000,
+                    expected_duration_ms=0,
                 )
                 switcher.play_source(
                     SourceSpec(
                         kind=fallback_kind,
                         path=fallback_path or "",
                         title="Fallback Testcard",
-                        max_duration_sec=5.0,
+                        max_duration_sec=None,
                     ),
                     stop_flag=self._stop_event,
                 )

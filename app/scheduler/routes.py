@@ -99,6 +99,10 @@ def add_rundown_item(
     db.add(item)
     db.flush()
     record_audit(db, user, "rundown_add", f"id={item.id} type={item.item_type}")
+    db.commit()
+    db.refresh(item)
+    if state_hub.snapshot.on_air_state == "SLATE_FILLER":
+        switcher.abort_current()
     return _serialize_item(item)
 
 
@@ -130,6 +134,9 @@ def reset_rundown(user: User = Depends(require_role("operator")), db: Session = 
     for r in rows:
         r.status = "queued"
     record_audit(db, user, "rundown_reset")
+    db.commit()
+    if state_hub.snapshot.on_air_state == "SLATE_FILLER":
+        switcher.abort_current()
     return {"ok": True}
 
 
