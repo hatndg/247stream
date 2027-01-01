@@ -2,67 +2,137 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Auto Stream</title>
-    <style>
-        body { font-family: sans-serif; }
-        .alert { padding: 15px; margin-bottom: 20px; border: 1px solid transparent; border-radius: 4px; }
-        .alert-danger { color: #a94442; background-color: #f2dede; border-color: #ebccd1; }
-        .alert-success { color: #3c763d; background-color: #dff0d8; border-color: #d6e9c6; }
-        .alert-info { color: #31708f; background-color: #d9edf7; border-color: #bce8f1; }
-        .status-running { color: green; }
-        .status-stopped { color: red; }
-    </style>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Streams &middot; 247Stream Console</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Mona+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='altare.css') }}">
 </head>
 <body>
-<h2>Auto Streaming System</h2>
-<p>
-    <a href="/">Home</a> | 
-    <a href="/restream">Restream</a> | 
-    <a href="/manage_backup">Backup & Restore</a> | 
-    <a href="/logout">Logout</a>
-</p>
+<header class="topbar">
+    <div class="topbar-inner">
+        <div class="topbar-left">
+            <a class="topbar-brand" href="/">
+                <span class="brand-mark">24</span>
+                <span class="brand-name">247Stream</span>
+            </a>
+            <nav class="nav-links">
+                <a class="nav-link active" href="/">Streams</a>
+                <a class="nav-link" href="/restream">Restream</a>
+                <a class="nav-link" href="/manage_backup">Backup &amp; Restore</a>
+            </nav>
+        </div>
+        <a class="btn btn-secondary btn-sm" href="/logout">Logout</a>
+    </div>
+</header>
 
 {% with messages = get_flashed_messages(with_categories=true) %}
   {% if messages %}
+    <div class="toast-stack">
     {% for category, message in messages %}
-      <div class="alert alert-{{ category }}">{{ message }}</div>
+      <div class="alert alert-{{ category }}">
+        <span>{{ message }}</span>
+        <button type="button" class="alert-close" aria-label="Close">&times;</button>
+      </div>
     {% endfor %}
+    </div>
   {% endif %}
 {% endwith %}
 
-<form method=post enctype=multipart/form-data>
-    <h3>Create New Stream</h3>
-    Name: <input name="name" required><br>
-    Video file: <input type=file name=video><br>
-    Or source URL (http/rtmp/rtsp): <input name="source" size="50"><br>
-    Loop video: <input type="checkbox" name="loop" checked><br>
-    RTMP Destinations (one per line):<br>
-    <textarea name="destinations" rows=4 cols=50 required></textarea><br>
-    <input type=submit value="Start Streaming">
-</form>
+<main class="container">
+    <div class="page-header">
+        <div>
+            <h1 class="page-title">Auto Streaming System</h1>
+            <p class="page-desc">Loop local media files or relay source URLs directly to RTMP destinations.</p>
+        </div>
+        <button type="button" class="btn btn-accent" data-modal-open="create-stream-modal">+ New Stream</button>
+    </div>
 
-<h3>Running Streams</h3>
-<table border="1" cellpadding="5" cellspacing="0">
-    <thead>
-        <tr>
-            <th>Name</th>
-            <th>Source</th>
-            <th>Status</th>
-            <th>Actions</th>
-        </tr>
-    </thead>
-    <tbody>
-    {% for s in streams %}
-      <tr>
-        <td>{{ s.name }}</td>
-        <td>{{ s.src }}</td>
-        <td><span class="status-{{ s.status.lower() }}">{{ s.status }}</span></td>
-        <td><a href="/stop/{{s.id}}" onclick="return confirm('Are you sure you want to stop this stream?');">Stop</a></td>
-      </tr>
-    {% else %}
-      <tr><td colspan="4">No streams defined.</td></tr>
-    {% endfor %}
-    </tbody>
-</table>
+    <div class="card-shell">
+        <div class="card" style="padding:0; overflow:hidden;">
+            <div class="table-wrap">
+                <table class="ui-table">
+                    <thead>
+                        <tr>
+                            <th>Name</th>
+                            <th>Source</th>
+                            <th>Status</th>
+                            <th style="text-align:right;">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                    {% for s in streams %}
+                      {% set st_low = s.status.lower() %}
+                      <tr>
+                        <td><strong>{{ s.name }}</strong></td>
+                        <td><span class="mono" style="font-size:12px;">{{ s.src }}</span></td>
+                        <td>
+                            {% if st_low == 'running' %}
+                              <span class="badge badge-live"><span class="badge-dot"></span>{{ s.status }}</span>
+                            {% else %}
+                              <span class="badge badge-danger"><span class="badge-dot"></span>{{ s.status }}</span>
+                            {% endif %}
+                        </td>
+                        <td style="text-align:right;">
+                            <a class="btn btn-ghost-danger btn-sm" href="/stop/{{ s.id }}"
+                               data-confirm="Are you sure you want to stop stream '{{ s.name }}'?"
+                               data-confirm-title="Stop Stream"
+                               data-confirm-ok="Stop Stream">Stop</a>
+                        </td>
+                      </tr>
+                    {% else %}
+                      <tr><td colspan="4" class="empty-state">No streams defined yet. Click <strong>+ New Stream</strong> to start broadcasting.</td></tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</main>
+
+<!-- Push In/Out Create Stream Modal -->
+<div class="modal-backdrop" id="create-stream-modal" hidden>
+    <div class="modal-shell" role="dialog" aria-modal="true" aria-labelledby="csm-title">
+        <div class="modal-card">
+            <form method="post" enctype="multipart/form-data">
+                <div class="modal-header">
+                    <span class="modal-title" id="csm-title">Create New Stream</span>
+                    <button type="button" class="alert-close" data-modal-close aria-label="Close">&times;</button>
+                </div>
+                <div class="modal-body">
+                    <div class="field">
+                        <label class="label" for="s-name">Stream Name</label>
+                        <input class="input" id="s-name" name="name" placeholder="e.g. 24/7 Music Channel" required>
+                    </div>
+                    <div class="field">
+                        <label class="label" for="s-video">Upload Video File</label>
+                        <input id="s-video" type="file" name="video">
+                    </div>
+                    <div class="field">
+                        <label class="label" for="s-source">Or Source URL (http / rtmp / rtsp)</label>
+                        <input class="input mono" id="s-source" name="source" placeholder="https://... or rtmp://...">
+                    </div>
+                    <div class="field">
+                        <label class="checkbox-row">
+                            <input type="checkbox" name="loop" checked>
+                            <span>Loop video continuously</span>
+                        </label>
+                    </div>
+                    <div class="field">
+                        <label class="label" for="s-dest">RTMP Destinations (one URL per line)</label>
+                        <textarea class="textarea" id="s-dest" name="destinations" rows="4" required placeholder="rtmps://a.rtmp.youtube.com/live2/xxxx-xxxx&#10;rtmps://live-api-s.facebook.com:443/rtmp/FB-xxxx"></textarea>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
+                    <button type="submit" class="btn btn-accent">Start Streaming</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<script src="{{ url_for('static', filename='altare.js') }}"></script>
 </body>
 </html>

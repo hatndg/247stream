@@ -2,68 +2,98 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Backup & Restore</title>
-    <style>
-        body { font-family: sans-serif; }
-        .alert { padding: 15px; margin-bottom: 20px; border: 1px solid transparent; border-radius: 4px; }
-        .alert-danger { color: #a94442; background-color: #f2dede; border-color: #ebccd1; }
-        .alert-success { color: #3c763d; background-color: #dff0d8; border-color: #d6e9c6; }
-        .container { max-width: 600px; margin: auto; }
-        fieldset { margin-bottom: 20px; }
-    </style>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Backup &amp; Restore &middot; 247Stream Console</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Mona+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='altare.css') }}">
 </head>
 <body>
-    <div class="container">
-        <h2>Backup & Restore</h2>
-        <p>
-            <a href="/">Home</a> | 
-            <a href="/restream">Restream</a> | 
-            <a href="/manage_backup">Backup & Restore</a> | 
-            <a href="/logout">Logout</a>
-        </p>
-        
-        {% with messages = get_flashed_messages(with_categories=true) %}
-          {% if messages %}
-            {% for category, message in messages %}
-              <div class="alert alert-{{ category }}">{{ message }}</div>
-            {% endfor %}
-          {% endif %}
-        {% endwith %}
-
-        <fieldset>
-            <legend><h3>Download Backup</h3></legend>
-            <p>
-                Download an encrypted backup of all currently defined streams.
-                The backup will be encrypted with your <strong>current</strong> password.
-            </p>
-            {% if backup_exists %}
-                <a href="/backup/download"><button>Download Encrypted Backup</button></a>
-            {% else %}
-                <p><i>No backup file found. One will be created when you change your password or click Download.</i></p>
-                <a href="/backup/download"><button>Create and Download Backup</button></a>
-            {% endif %}
-        </fieldset>
-
-        <fieldset>
-            <legend><h3>Restore from Backup</h3></legend>
-            <p>
-                Upload a previously saved backup file and enter the password that was used to encrypt it.
-                <strong>Warning:</strong> This will stop all current streams and replace them with the ones from the backup.
-            </p>
-            <form action="/backup/restore" method="post" enctype="multipart/form-data">
-                <p>
-                    <label for="backup_file">Backup File (.json):</label><br>
-                    <input type="file" name="backup_file" id="backup_file" required>
-                </p>
-                <p>
-                    <label for="password">Password for this backup file:</label><br>
-                    <input type="password" name="password" id="password" required>
-                </p>
-                <p>
-                    <input type="submit" value="Restore Streams" onclick="return confirm('Are you sure? This will stop and replace all current streams.');">
-                </p>
-            </form>
-        </fieldset>
+<header class="topbar">
+    <div class="topbar-inner">
+        <div class="topbar-left">
+            <a class="topbar-brand" href="/">
+                <span class="brand-mark">24</span>
+                <span class="brand-name">247Stream</span>
+            </a>
+            <nav class="nav-links">
+                <a class="nav-link" href="/">Streams</a>
+                <a class="nav-link" href="/restream">Restream</a>
+                <a class="nav-link active" href="/manage_backup">Backup &amp; Restore</a>
+            </nav>
+        </div>
+        <a class="btn btn-secondary btn-sm" href="/logout">Logout</a>
     </div>
+</header>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% if messages %}
+    <div class="toast-stack">
+    {% for category, message in messages %}
+      <div class="alert alert-{{ category }}">
+        <span>{{ message }}</span>
+        <button type="button" class="alert-close" aria-label="Close">&times;</button>
+      </div>
+    {% endfor %}
+    </div>
+  {% endif %}
+{% endwith %}
+
+<main class="container container-narrow">
+    <div class="page-header">
+        <div>
+            <h1 class="page-title">Backup &amp; Restore</h1>
+            <p class="page-desc">Export and restore encrypted stream configurations using your console password.</p>
+        </div>
+    </div>
+
+    <div class="card-shell">
+        <div class="card">
+            <div class="card-header">
+                <div>
+                    <h2 class="card-title">Download Backup</h2>
+                    <p class="card-sub">Encrypted with your <strong>current</strong> console password.</p>
+                </div>
+            </div>
+            {% if backup_exists %}
+                <a class="btn btn-accent" href="/backup/download">Download Encrypted Backup</a>
+            {% else %}
+                <p class="muted" style="margin:0 0 12px;">No backup file found yet. One will be created automatically when you click below.</p>
+                <a class="btn btn-accent" href="/backup/download">Create &amp; Download Backup</a>
+            {% endif %}
+        </div>
+    </div>
+
+    <div class="card-shell">
+        <div class="card">
+            <div class="card-header">
+                <div>
+                    <h2 class="card-title">Restore from Backup</h2>
+                    <p class="card-sub">Upload a saved <code>.json</code> backup and enter the password used to encrypt it.</p>
+                </div>
+            </div>
+            <div class="alert alert-warning">
+                <span><strong>Warning:</strong> Restoring will stop all current streams and replace them with the ones from the backup file.</span>
+            </div>
+            <form action="/backup/restore" method="post" enctype="multipart/form-data">
+                <div class="field">
+                    <label class="label" for="backup_file">Backup File (.json)</label>
+                    <input type="file" name="backup_file" id="backup_file" required>
+                </div>
+                <div class="field">
+                    <label class="label" for="password">Backup Password</label>
+                    <input class="input" type="password" name="password" id="password" placeholder="Password used when encrypting backup" required>
+                </div>
+                <button type="submit" class="btn btn-danger"
+                        data-confirm="Are you sure? This will stop and replace all current streams."
+                        data-confirm-title="Restore Backup"
+                        data-confirm-ok="Restore Streams">Restore Streams</button>
+            </form>
+        </div>
+    </div>
+</main>
+
+<script src="{{ url_for('static', filename='altare.js') }}"></script>
 </body>
 </html>
