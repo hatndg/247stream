@@ -189,14 +189,42 @@ function mcrApp() {
       this.connectWs();
       this.reloadHls();
     },
+    pollTimer: null,
+    wsRetries: 0,
     connectWs() {
-      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      const ws = new WebSocket(`${proto}://${location.host}/ws/telemetry`);
-      ws.onmessage = (e) => {
-        const msg = JSON.parse(e.data);
-        if (msg.type === 'state') this.state = { ...this.state, ...msg.data };
+      const startPolling = () => {
+        if (this.pollTimer) return;
+        this.pollTimer = setInterval(async () => {
+          try {
+            const data = await api('/api/system/state');
+            this.state = { ...this.state, ...data };
+          } catch (_) {}
+        }, 2000);
       };
-      ws.onclose = () => setTimeout(() => this.connectWs(), 2000);
+      if (this.wsRetries >= 2) {
+        startPolling();
+        return;
+      }
+      try {
+        const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+        const ws = new WebSocket(`${proto}://${location.host}/ws/telemetry`);
+        ws.onopen = () => {
+          this.wsRetries = 0;
+          if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
+        };
+        ws.onmessage = (e) => {
+          const msg = JSON.parse(e.data);
+          if (msg.type === 'state') this.state = { ...this.state, ...msg.data };
+        };
+        ws.onerror = () => startPolling();
+        ws.onclose = () => {
+          this.wsRetries += 1;
+          startPolling();
+          if (this.wsRetries < 2) setTimeout(() => this.connectWs(), 3000);
+        };
+      } catch (_) {
+        startPolling();
+      }
     },
     reloadHls() {
       const v = document.getElementById('pgm-video');
