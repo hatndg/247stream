@@ -6,6 +6,7 @@ import hashlib
 import threading
 import time
 import uuid
+import secrets
 import psutil
 # Thư viện cho mã hóa
 from cryptography.fernet import Fernet, InvalidToken
@@ -21,9 +22,15 @@ app.secret_key = os.environ.get("SECRET_KEY", "supersecretkey_for_flask_session"
 UPLOAD_FOLDER = "uploads"
 PASS_FILE = "password.txt"
 STREAMS_FILE = "streams.json"
+RESTREAMS_FILE = "restreams.json"
 BACKUP_FILE = "streams_backup.json" # File backup được mã hóa
 DEFAULT_PASS = "Admin@123"
+DEFAULT_RTMP_PORT = int(os.environ.get("RTMP_PORT", 1935))
 PROCESSES = {}
+RESTREAM_THREADS = {}
+RESTREAM_PROCS = {}
+RESTREAM_STATUS = {}
+RESTREAM_LOCK = threading.Lock()
 
 # --- Setup ---
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
@@ -385,7 +392,297 @@ def automatic_restore_on_startup():
     except Exception as e:
         print(f"Error during automatic restore: {e}")
 
+# === Restream Ingest (Receive RTMP -> Push to multiple destinations, -c copy) ===
+
+def load_restreams():
+    if os.path.exists(RESTREAMS_FILE):
+        try:
+            with open(RESTREAMS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except json.JSONDecodeError:
+            return []
+    return []
+
+def save_restreams(data):
+    tmp = RESTREAMS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, RESTREAMS_FILE)
+
+def _clean_dest_list(raw_text: str) -> list:
+    return [d.strip() for d in (raw_text or "").splitlines() if d.strip()]
+
+def build_restream_cmd(info: dict) -> list:
+    port = int(info.get("port") or DEFAULT_RTMP_PORT)
+    app_path = (info.get("app_path") or "live").strip("/") or "live"
+    stream_key = (info.get("stream_key") or "").strip()
+    ingest_url = f"rtmp://0.0.0.0:{port}/{app_path}/{stream_key}"
+    dests = [d.strip() for d in info.get("dests", []) if d.strip()]
+
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "warning",
+        "-progress", "pipe:1",
+        "-listen", "1",
+        "-i", ingest_url,
+        "-c", "copy",
+        "-map", "0:v", "-map", "0:a?",
+    ]
+    if len(dests) == 1:
+        d = dests[0]
+        if d.lower().startswith("srt://"):
+            cmd += ["-f", "mpegts", d]
+        else:
+            cmd += ["-f", "flv", "-flvflags", "no_duration_filesize", d]
+    else:
+        slaves = []
+        for d in dests:
+            if d.lower().startswith("srt://"):
+                slaves.append(f"[f=mpegts:onfail=ignore]{d}")
+            else:
+                slaves.append(f"[f=flv:flvflags=no_duration_filesize:onfail=ignore]{d}")
+        cmd += ["-f", "tee", "|".join(slaves)]
+    return cmd
+
+def stop_restream_proc(rid: str):
+    with RESTREAM_LOCK:
+        proc = RESTREAM_PROCS.pop(rid, None)
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+def restream_loop(rid: str):
+    while True:
+        items = load_restreams()
+        info = next((r for r in items if r["id"] == rid), None)
+        if not info or not info.get("enabled", True):
+            RESTREAM_STATUS[rid] = {"state": "Stopped", "last_error": "", "bitrate": "", "fps": ""}
+            break
+
+        dests = [d.strip() for d in info.get("dests", []) if d.strip()]
+        if not dests:
+            RESTREAM_STATUS[rid] = {"state": "No destinations", "last_error": "Chưa có URL đích nào", "bitrate": "", "fps": ""}
+            time.sleep(2)
+            continue
+
+        cmd = build_restream_cmd(info)
+        RESTREAM_STATUS[rid] = {"state": "Listening", "last_error": "", "bitrate": "", "fps": ""}
+        print(f"[Restream {rid}] Listening on port {info.get('port')} /{info.get('app_path')}/{info.get('stream_key')} -> {len(dests)} dest(s)")
+
+        err_lines = []
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            with RESTREAM_LOCK:
+                RESTREAM_PROCS[rid] = proc
+
+            def _read_stderr(pipe):
+                try:
+                    for line in pipe:
+                        txt = line.strip()
+                        if txt:
+                            err_lines.append(txt)
+                            if len(err_lines) > 5:
+                                err_lines.pop(0)
+                            print(f"[Restream {rid}] {txt}")
+                except Exception:
+                    pass
+
+            threading.Thread(target=_read_stderr, args=(proc.stderr,), daemon=True).start()
+
+            fps_val = ""
+            br_val = ""
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    line = line.strip()
+                    if line.startswith("fps="):
+                        fps_val = line.split("=", 1)[1].strip()
+                    elif line.startswith("bitrate="):
+                        br_val = line.split("=", 1)[1].strip()
+                    elif line.startswith("progress="):
+                        RESTREAM_STATUS[rid] = {
+                            "state": "Live",
+                            "last_error": err_lines[-1] if err_lines else "",
+                            "bitrate": br_val,
+                            "fps": fps_val,
+                        }
+            proc.wait()
+        except Exception as exc:
+            err_lines.append(str(exc))
+            print(f"[Restream {rid}] Error: {exc}")
+        finally:
+            with RESTREAM_LOCK:
+                RESTREAM_PROCS.pop(rid, None)
+
+        # Re-check if still enabled before auto-restarting listener
+        items_after = load_restreams()
+        info_after = next((r for r in items_after if r["id"] == rid), None)
+        if not info_after or not info_after.get("enabled", True):
+            RESTREAM_STATUS[rid] = {"state": "Stopped", "last_error": "", "bitrate": "", "fps": ""}
+            break
+
+        RESTREAM_STATUS[rid] = {
+            "state": "Waiting (reconnect)",
+            "last_error": err_lines[-1] if err_lines else "",
+            "bitrate": "",
+            "fps": "",
+        }
+        time.sleep(1)
+
+    with RESTREAM_LOCK:
+        RESTREAM_THREADS.pop(rid, None)
+
+def start_restream_thread(rid: str):
+    with RESTREAM_LOCK:
+        t = RESTREAM_THREADS.get(rid)
+        if t and t.is_alive():
+            return
+        t = threading.Thread(target=restream_loop, args=(rid,), daemon=True)
+        RESTREAM_THREADS[rid] = t
+        t.start()
+
+@app.route("/restream", methods=["GET", "POST"])
+def restream_page():
+    if not session.get("logged"):
+        return redirect("/login")
+
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        port_raw = request.form.get("port", str(DEFAULT_RTMP_PORT)).strip()
+        app_path = (request.form.get("app_path", "live").strip().strip("/") or "live")
+        stream_key = request.form.get("stream_key", "").strip() or secrets.token_urlsafe(12)
+        dests = _clean_dest_list(request.form.get("destinations", ""))
+
+        try:
+            port = int(port_raw)
+            if not (1 <= port <= 65535):
+                raise ValueError()
+        except ValueError:
+            flash("Invalid RTMP port (1-65535).", "danger")
+            return redirect(url_for("restream_page"))
+
+        if not name or not dests:
+            flash("Name and at least 1 destination URL are required.", "danger")
+            return redirect(url_for("restream_page"))
+
+        items = load_restreams()
+        # Warn if same port already has an active listener
+        if any(int(r.get("port", 0)) == port and r.get("enabled", True) for r in items):
+            flash(f"Warning: port {port} is already used by another enabled restream. Use a different port for each simultaneous channel.", "warning")
+
+        rid = str(uuid.uuid4())
+        info = {
+            "id": rid,
+            "name": name,
+            "port": port,
+            "app_path": app_path,
+            "stream_key": stream_key,
+            "dests": dests,
+            "enabled": True,
+        }
+        items.append(info)
+        save_restreams(items)
+        start_restream_thread(rid)
+        flash(f"Restream '{name}' created and listening on port {port}!", "success")
+        return redirect(url_for("restream_page"))
+
+    host = request.host.split(":")[0]
+    rows = []
+    for r in load_restreams():
+        st = RESTREAM_STATUS.get(r["id"], {"state": "Stopped" if not r.get("enabled", True) else "Starting", "last_error": "", "bitrate": "", "fps": ""})
+        app_path = (r.get("app_path") or "live").strip("/") or "live"
+        r_view = dict(r)
+        r_view["status"] = st["state"]
+        r_view["last_error"] = st.get("last_error", "")
+        r_view["bitrate"] = st.get("bitrate", "")
+        r_view["fps"] = st.get("fps", "")
+        r_view["server_url"] = f"rtmp://{host}:{r.get('port', DEFAULT_RTMP_PORT)}/{app_path}"
+        r_view["full_url"] = f"rtmp://{host}:{r.get('port', DEFAULT_RTMP_PORT)}/{app_path}/{r.get('stream_key', '')}"
+        rows.append(r_view)
+
+    return render_template("restream.html", restreams=rows, default_port=DEFAULT_RTMP_PORT)
+
+@app.route("/restream/update/<rid>", methods=["POST"])
+def restream_update(rid):
+    if not session.get("logged"):
+        return redirect("/login")
+    items = load_restreams()
+    item = next((r for r in items if r["id"] == rid), None)
+    if not item:
+        flash("Restream not found.", "danger")
+        return redirect(url_for("restream_page"))
+
+    dests = _clean_dest_list(request.form.get("destinations", ""))
+    if not dests:
+        flash("At least 1 destination URL is required.", "danger")
+        return redirect(url_for("restream_page"))
+    item["dests"] = dests
+    new_key = request.form.get("stream_key", "").strip()
+    if new_key:
+        item["stream_key"] = new_key
+    port_raw = request.form.get("port", "").strip()
+    if port_raw.isdigit() and 1 <= int(port_raw) <= 65535:
+        item["port"] = int(port_raw)
+    save_restreams(items)
+    stop_restream_proc(rid)
+    if item.get("enabled", True):
+        start_restream_thread(rid)
+    flash(f"Updated '{item['name']}' and restarted listener.", "success")
+    return redirect(url_for("restream_page"))
+
+@app.route("/restream/toggle/<rid>")
+def restream_toggle(rid):
+    if not session.get("logged"):
+        return redirect("/login")
+    items = load_restreams()
+    item = next((r for r in items if r["id"] == rid), None)
+    if item:
+        item["enabled"] = not item.get("enabled", True)
+        save_restreams(items)
+        if item["enabled"]:
+            start_restream_thread(rid)
+            flash(f"Started restream '{item['name']}'.", "success")
+        else:
+            stop_restream_proc(rid)
+            flash(f"Paused restream '{item['name']}'.", "info")
+    return redirect(url_for("restream_page"))
+
+@app.route("/restream/restart/<rid>")
+def restream_restart(rid):
+    if not session.get("logged"):
+        return redirect("/login")
+    stop_restream_proc(rid)
+    start_restream_thread(rid)
+    flash("Restream listener restarted.", "info")
+    return redirect(url_for("restream_page"))
+
+@app.route("/restream/delete/<rid>")
+def restream_delete(rid):
+    if not session.get("logged"):
+        return redirect("/login")
+    items = [r for r in load_restreams() if r["id"] != rid]
+    save_restreams(items)
+    stop_restream_proc(rid)
+    RESTREAM_STATUS.pop(rid, None)
+    flash("Restream deleted.", "info")
+    return redirect(url_for("restream_page"))
+
+def restore_restreams_on_startup():
+    for r in load_restreams():
+        if r.get("enabled", True):
+            start_restream_thread(r["id"])
+
+restore_restreams_on_startup()
+
 if __name__ == "__main__":
     if not app.debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
         automatic_restore_on_startup()
-    app.run(host="0.0.0.0", port=10000)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
