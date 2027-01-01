@@ -127,6 +127,8 @@ def seed_defaults(session: Session) -> None:
         "disk_quota_gb": settings.disk_quota_gb,
         "loop_rundown": True,
         "fallback_asset_id": None,
+        "fallback_mode": "testcard",  # testcard | slate
+        "testcard_tone": False,
         "slate_title": "247TV — SẼ PHÁT SÓNG TRONG GIÂY LÁT",
         "slate_subtitle": "Hệ thống phát sóng tự động 24/7",
     }

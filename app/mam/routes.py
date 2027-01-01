@@ -177,9 +177,14 @@ async def upload_asset(
     db.flush()
     enforce_disk_quota(db, protect_asset_id=asset.id)
     record_audit(db, user, "mam_upload", f"id={asset.id} title={asset.title}")
+    asset_id = asset.id
+    if auto_normalize:
+        asset.status = "normalizing"
+    db.commit()
+    db.refresh(asset)
 
     if auto_normalize:
-        threading.Thread(target=normalize_asset, args=(asset.id,), daemon=True).start()
+        threading.Thread(target=normalize_asset, args=(asset_id,), daemon=True).start()
 
     return _serialize_asset(asset)
 
@@ -203,6 +208,8 @@ def add_url_asset(
     db.add(asset)
     db.flush()
     record_audit(db, user, "mam_add_url", f"id={asset.id} url={asset.source_ref[:80]}")
+    db.commit()
+    db.refresh(asset)
     return _serialize_asset(asset)
 
 
@@ -226,9 +233,12 @@ def add_gdrive_asset(
     db.add(asset)
     db.flush()
     record_audit(db, user, "mam_add_gdrive", f"id={asset.id} fid={fid}")
+    asset_id = asset.id
+    db.commit()
+    db.refresh(asset)
 
     if payload.download_now:
-        background_tasks.add_task(_bg_download_gdrive, asset.id, payload.url_or_id.strip(), payload.auto_normalize)
+        background_tasks.add_task(_bg_download_gdrive, asset_id, payload.url_or_id.strip(), payload.auto_normalize)
     return _serialize_asset(asset)
 
 
@@ -243,8 +253,10 @@ def trigger_gdrive_download(
     if not asset or asset.source_type != "gdrive":
         raise HTTPException(status_code=404, detail="Không tìm thấy asset Google Drive")
     asset.status = "downloading"
-    background_tasks.add_task(_bg_download_gdrive, asset.id, asset.source_ref, False)
+    source_ref = asset.source_ref
     record_audit(db, user, "mam_gdrive_download", f"id={asset.id}")
+    db.commit()
+    background_tasks.add_task(_bg_download_gdrive, asset_id, source_ref, False)
     return {"ok": True}
 
 
@@ -259,8 +271,9 @@ def trigger_normalize(
     if not asset or not asset.local_path:
         raise HTTPException(status_code=404, detail="Asset chưa có file cục bộ để chuẩn hóa")
     asset.status = "normalizing"
-    background_tasks.add_task(normalize_asset, asset.id)
     record_audit(db, user, "mam_normalize", f"id={asset.id}")
+    db.commit()
+    background_tasks.add_task(normalize_asset, asset_id)
     return {"ok": True}
 
 

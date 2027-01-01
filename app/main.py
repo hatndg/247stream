@@ -102,7 +102,8 @@ def read_settings(_: User = Depends(require_role("viewer")), db: Session = Depen
         "channel_name", "timezone", "master_width", "master_height", "master_fps",
         "master_video_bitrate", "master_audio_bitrate", "x264_preset", "x264_threads",
         "master_mode", "cg_backend", "disk_quota_gb", "loop_rundown",
-        "fallback_asset_id", "slate_title", "slate_subtitle",
+        "fallback_asset_id", "fallback_mode", "testcard_tone",
+        "slate_title", "slate_subtitle",
     ]
     return {k: get_setting(db, k) for k in keys}
 
@@ -122,7 +123,8 @@ def update_settings(
         "channel_name", "timezone", "master_width", "master_height", "master_fps",
         "master_video_bitrate", "master_audio_bitrate", "x264_preset", "x264_threads",
         "master_mode", "cg_backend", "disk_quota_gb", "loop_rundown",
-        "fallback_asset_id", "slate_title", "slate_subtitle",
+        "fallback_asset_id", "fallback_mode", "testcard_tone",
+        "slate_title", "slate_subtitle",
     }
     for k, v in payload.settings.items():
         if k in allowed:

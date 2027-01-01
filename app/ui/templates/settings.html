@@ -27,8 +27,18 @@
           <option value="passthrough">Passthrough (Siêu nhẹ CPU)</option>
         </select>
       </div>
+      <div>
+        <label class="text-slate-600 font-medium">Chế độ chờ khi trống lịch</label>
+        <select x-model="cfg.fallback_mode" class="field">
+          <option value="testcard">Testcard (SMPTE HD Color Bars)</option>
+          <option value="slate">Slate nền tối tối giản</option>
+        </select>
+      </div>
+      <label class="flex items-center gap-2 pt-5 text-slate-700">
+        <input type="checkbox" x-model="cfg.testcard_tone" /> Phát âm chuẩn 1 kHz trên Testcard
+      </label>
     </div>
-    <input x-model="cfg.slate_title" placeholder="Tiêu đề màn hình Slate" class="field" />
+    <input x-model="cfg.slate_title" placeholder="Tiêu đề màn hình Testcard / Slate" class="field" />
     <input x-model="cfg.slate_subtitle" placeholder="Phụ đề màn hình Slate" class="field" />
     <div class="flex gap-2">
       <button @click="saveSettings(true)" class="btn btn-primary">💾 Lưu & Restart Master</button>

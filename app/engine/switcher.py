@@ -49,24 +49,58 @@ class GaplessSwitcher:
             fps = int(get_setting(db, "master_fps", settings.master_fps))
             vbit = str(get_setting(db, "master_video_bitrate", settings.master_video_bitrate))
             abit = str(get_setting(db, "master_audio_bitrate", settings.master_audio_bitrate))
+            channel_name = str(get_setting(db, "channel_name", "247TV Live"))
             slate_title = str(get_setting(db, "slate_title", "247TV LIVE"))
             slate_sub = str(get_setting(db, "slate_subtitle", "Automated Playout 24/7"))
+            fallback_mode = str(get_setting(db, "fallback_mode", "testcard"))
+            testcard_tone = bool(get_setting(db, "testcard_tone", False))
 
         cmd = [settings.ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-re"]
 
         if spec.kind == "slate" or not spec.path:
-            # Generate crisp color-bars/slate + silent audio (no missing file risk!)
-            cmd += [
-                "-f", "lavfi", "-i", f"color=c=0x0f172a:s={w}x{h}:r={fps}",
-                "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-            ]
+            safe_ch = channel_name.replace(":", "\\:").replace("'", "")
             safe_t = slate_title.replace(":", "\\:").replace("'", "")
             safe_s = slate_sub.replace(":", "\\:").replace("'", "")
-            vf = (
-                f"drawtext=text='{safe_t}':fontcolor=white:fontsize=54:x=(w-text_w)/2:y=(h-text_h)/2-30,"
-                f"drawtext=text='{safe_s}':fontcolor=0x94a3b8:fontsize=28:x=(w-text_w)/2:y=(h-text_h)/2+40"
-            )
+
+            if fallback_mode == "slate":
+                cmd += [
+                    "-f", "lavfi", "-i", f"color=c=0x0f172a:s={w}x{h}:r={fps}",
+                    "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                ]
+                vf = (
+                    f"drawtext=text='{safe_t}':fontcolor=white:fontsize=54:x=(w-text_w)/2:y=(h-text_h)/2-30,"
+                    f"drawtext=text='{safe_s}':fontcolor=0x94a3b8:fontsize=28:x=(w-text_w)/2:y=(h-text_h)/2+40"
+                )
+            else:
+                # Default: Broadcast SMPTE HD Color Bars Testcard
+                cmd += ["-f", "lavfi", "-i", f"smptehdbars=size={w}x{h}:rate={fps}"]
+                if testcard_tone:
+                    cmd += [
+                        "-f", "lavfi",
+                        "-i", "sine=frequency=1000:sample_rate=48000",
+                    ]
+                else:
+                    cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+
+                box_w = int(w * 0.56)
+                box_h = int(h * 0.28)
+                box_x = (w - box_w) // 2
+                box_y = (h - box_h) // 2
+                f_lg = max(32, int(h * 0.052))
+                f_md = max(20, int(h * 0.028))
+                f_sm = max(16, int(h * 0.022))
+                spec_lbl = f"TEST CARD  •  {w}x{h}p{fps}  •  NO PROGRAM"
+                vf = (
+                    f"drawbox=x={box_x}:y={box_y}:w={box_w}:h={box_h}:color=0x0f172a@0.86:t=fill,"
+                    f"drawbox=x={box_x}:y={box_y}:w={box_w}:h=6:color=0xdc2626@1.0:t=fill,"
+                    f"drawtext=text='{safe_ch}':fontcolor=white:fontsize={f_lg}:x=(w-text_w)/2:y={box_y + int(box_h * 0.22)},"
+                    f"drawtext=text='{safe_t}':fontcolor=0xe2e8f0:fontsize={f_md}:x=(w-text_w)/2:y={box_y + int(box_h * 0.52)},"
+                    f"drawtext=text='{spec_lbl}':fontcolor=0xfbbf24:fontsize={f_sm}:x=(w-text_w)/2:y={box_y + int(box_h * 0.76)}"
+                )
+
             cmd += ["-vf", vf]
+            if testcard_tone and fallback_mode != "slate":
+                cmd += ["-af", "volume=0.1,pan=stereo|c0=c0|c1=c0"]
             if spec.max_duration_sec:
                 cmd += ["-t", f"{spec.max_duration_sec:.2f}"]
         else:

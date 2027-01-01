@@ -290,8 +290,8 @@ class PlayoutScheduler:
             if not item_info:
                 state_hub.update(
                     on_air_state=OnAirState.SLATE_FILLER.value,
-                    current_title="Slate / Chờ lịch phát sóng",
-                    current_source=fallback_path or "lavfi:slate",
+                    current_title="Testcard / Chờ lịch phát sóng" if fallback_kind == "slate" else "Fallback Video",
+                    current_source=fallback_path or "lavfi:smptehdbars",
                     current_rundown_id=None,
                     started_at_ts=time.time(),
                     expected_duration_ms=10000,
@@ -300,7 +300,7 @@ class PlayoutScheduler:
                     SourceSpec(
                         kind=fallback_kind,
                         path=fallback_path or "",
-                        title="Fallback Slate",
+                        title="Fallback Testcard",
                         max_duration_sec=5.0,
                     ),
                     stop_flag=self._stop_event,
