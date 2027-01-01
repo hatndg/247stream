@@ -5,7 +5,7 @@
     <title>Restream Ingest - Auto Stream</title>
     <style>
         body { font-family: sans-serif; }
-        .alert { padding: 12px; margin-bottom: 16px; border: 1px solid transparent; border-radius: 4px; }
+        .alert { padding: 10px 12px; margin-bottom: 14px; border: 1px solid transparent; border-radius: 4px; }
         .alert-danger { color: #a94442; background-color: #f2dede; border-color: #ebccd1; }
         .alert-success { color: #3c763d; background-color: #dff0d8; border-color: #d6e9c6; }
         .alert-info { color: #31708f; background-color: #d9edf7; border-color: #bce8f1; }
@@ -16,6 +16,12 @@
         .status-waiting { color: #b45309; }
         code { background: #f2f2f2; padding: 2px 4px; }
         textarea { font-family: monospace; }
+        .channel-box { border: 1px solid #999; padding: 10px; margin-bottom: 18px; }
+        .dest-table { width: 100%; margin-top: 8px; border-collapse: collapse; }
+        .dest-table th { background: #f4f4f4; text-align: left; }
+        .muted { color: #555; font-size: 0.9em; }
+        .err { color: #a94442; font-size: 0.85em; }
+        .mono { font-family: monospace; }
     </style>
 </head>
 <body>
@@ -35,77 +41,139 @@
   {% endif %}
 {% endwith %}
 
-<p><i>Push RTMP from OBS Studio to the ingest URL below; server copies stream (<code>-c copy</code>, very low CPU) and pushes simultaneously to all destinations (RTMP / RTMPS / SRT). If one destination drops, others keep running.</i></p>
+<p><i>Push RTMP from OBS Studio to the ingest URL below. Server copies the stream (<code>-c copy</code>, very low CPU) and fans out independently to each destination (RTMP / RTMPS / SRT). <b>You can add, edit, pause, restart, or remove destinations while LIVE without disconnecting OBS or interrupting other destinations.</b></i></p>
 
 <form method="post">
     <h3>Create New Restream Ingest</h3>
-    Name: <input name="name" required placeholder="e.g. Main Restream"><br><br>
-    RTMP Port: <input name="port" type="number" min="1" max="65535" value="{{ default_port }}" required>
+    Name: <input name="name" required placeholder="e.g. Main Restream">
+    &nbsp; RTMP Port: <input name="port" type="number" min="1" max="65535" value="{{ default_port }}" required style="width:80px">
     &nbsp; Path: <input name="app_path" value="live" size="10">
-    &nbsp; Stream Key (leave blank to auto-generate): <input name="stream_key" size="22"><br><br>
-    Destinations (one URL per line, RTMP/RTMPS/SRT):<br>
-    <textarea name="destinations" rows="4" cols="70" required placeholder="rtmps://a.rtmp.youtube.com/live2/xxxx-xxxx&#10;rtmps://live-api-s.facebook.com:443/rtmp/FB-xxxx&#10;rtmp://live.twitch.tv/app/live_xxxx"></textarea><br><br>
+    &nbsp; Stream Key (blank = auto): <input name="stream_key" size="20"><br><br>
+    Initial Destinations (optional, one URL per line or <code>Name|URL</code>; you can also add while live):<br>
+    <textarea name="destinations" rows="3" cols="75" placeholder="YouTube|rtmps://a.rtmp.youtube.com/live2/xxxx-xxxx&#10;rtmps://live-api-s.facebook.com:443/rtmp/FB-xxxx&#10;Twitch|rtmp://live.twitch.tv/app/live_xxxx"></textarea><br><br>
     <input type="submit" value="Create &amp; Start Listening">
 </form>
 
 <hr>
 
 <h3>Restream Channels</h3>
-<table border="1" cellpadding="6" cellspacing="0" width="100%">
-    <thead>
+
+{% for r in restreams %}
+  {% set st_low = r.status.lower() %}
+  <div class="channel-box">
+    <table border="1" cellpadding="6" cellspacing="0" width="100%">
         <tr>
-            <th>Name</th>
-            <th>OBS Ingest Settings</th>
-            <th>Status</th>
-            <th>Destinations (Edit &amp; Save)</th>
-            <th>Actions</th>
+            <td width="22%" valign="top">
+                <strong>{{ r.name }}</strong><br>
+                <span class="muted">Port: {{ r.port }}</span><br><br>
+                {% if st_low == 'live' %}
+                  <span class="status-live">&#9679; {{ r.status }}</span>
+                {% elif st_low == 'listening' %}
+                  <span class="status-listening">&#9679; {{ r.status }}</span>
+                {% elif st_low.startswith('waiting') %}
+                  <span class="status-waiting">{{ r.status }}</span>
+                {% else %}
+                  <span class="status-stopped">{{ r.status }}</span>
+                {% endif %}
+                {% if r.bitrate %}
+                  <br><small>In: {{ r.bitrate }}</small>
+                {% endif %}
+                {% if r.last_error %}
+                  <br><span class="err">{{ r.last_error }}</span>
+                {% endif %}
+            </td>
+            <td width="63%" valign="top">
+                <strong>OBS Ingest:</strong><br>
+                Server: <code>{{ r.server_url }}</code><br>
+                Key: <code>{{ r.stream_key }}</code><br>
+                Full URL: <code>{{ r.full_url }}</code>
+                <details style="margin-top:6px;">
+                    <summary><small>Edit Ingest Settings (changing Port/Path/Key restarts OBS listener)</small></summary>
+                    <form method="post" action="/restream/update/{{ r.id }}" style="margin-top:6px;">
+                        Name: <input name="name" value="{{ r.name }}" size="14">
+                        Port: <input name="port" type="number" min="1" max="65535" value="{{ r.port }}" style="width:70px">
+                        Path: <input name="app_path" value="{{ r.app_path }}" size="8">
+                        Key: <input name="stream_key" value="{{ r.stream_key }}" size="18">
+                        <input type="submit" value="Update Ingest">
+                    </form>
+                </details>
+            </td>
+            <td width="15%" valign="top">
+                <a href="/restream/toggle/{{ r.id }}">{{ "Pause Channel" if r.enabled else "Start Channel" }}</a><br>
+                <a href="/restream/restart/{{ r.id }}" onclick="return confirm('Restarting the ingest listener will briefly disconnect OBS. Continue?');">Restart Listener</a><br>
+                <a href="/restream/delete/{{ r.id }}" onclick="return confirm('Delete this restream channel and all its destinations?');">Delete Channel</a>
+            </td>
         </tr>
-    </thead>
-    <tbody>
-    {% for r in restreams %}
-      <tr>
-        <td valign="top"><strong>{{ r.name }}</strong><br>Port: {{ r.port }}</td>
-        <td valign="top">
-            Server: <code>{{ r.server_url }}</code><br>
-            Key: <code>{{ r.stream_key }}</code><br>
-            Full URL: <code>{{ r.full_url }}</code>
-        </td>
-        <td valign="top">
-            {% set st_low = r.status.lower() %}
-            {% if st_low == 'live' %}
-              <span class="status-live">{{ r.status }}</span>
-            {% elif st_low == 'listening' %}
-              <span class="status-listening">{{ r.status }}</span>
-            {% elif st_low.startswith('waiting') %}
-              <span class="status-waiting">{{ r.status }}</span>
-            {% else %}
-              <span class="status-stopped">{{ r.status }}</span>
-            {% endif %}
-            {% if r.bitrate or r.fps %}
-              <br><small>{{ r.bitrate }} {{ r.fps }} fps</small>
-            {% endif %}
-            {% if r.last_error %}
-              <br><small style="color:#a94442;">{{ r.last_error }}</small>
-            {% endif %}
-        </td>
-        <td valign="top">
-            <form method="post" action="/restream/update/{{ r.id }}">
-                Key: <input name="stream_key" value="{{ r.stream_key }}" size="20">
-                Port: <input name="port" type="number" value="{{ r.port }}" style="width:70px"><br>
-                <textarea name="destinations" rows="3" cols="52" required>{{ "\n".join(r.dests) }}</textarea><br>
-                <input type="submit" value="Save &amp; Restart">
-            </form>
-        </td>
-        <td valign="top">
-            <a href="/restream/toggle/{{ r.id }}">{{ "Pause" if r.enabled else "Start" }}</a><br>
-            <a href="/restream/restart/{{ r.id }}">Restart</a><br>
-            <a href="/restream/delete/{{ r.id }}" onclick="return confirm('Delete this restream channel?');">Delete</a>
-        </td>
-      </tr>
-    {% else %}
-      <tr><td colspan="5">No restream channels configured yet.</td></tr>
-    {% endfor %}
-    </tbody>
-</table>
+    </table>
+
+    <table border="1" cellpadding="5" cellspacing="0" class="dest-table">
+        <thead>
+            <tr>
+                <th width="55%">Destination (Name &amp; URL — hot-edit while LIVE)</th>
+                <th width="22%">Status</th>
+                <th width="23%">Actions</th>
+            </tr>
+        </thead>
+        <tbody>
+        {% for d in r.destinations %}
+          {% set dst_low = d.status.lower() %}
+          <tr>
+            <td>
+                <form method="post" action="/restream/{{ r.id }}/dest/{{ d.id }}/update" style="margin:0;">
+                    <input name="name" value="{{ d.name }}" size="12" placeholder="Name" required>
+                    <input name="url" value="{{ d.url }}" size="48" class="mono" placeholder="rtmp://... or rtmps://... or srt://..." required>
+                    <input type="submit" value="Save">
+                </form>
+            </td>
+            <td>
+                {% if dst_low == 'live' %}
+                  <span class="status-live">&#9679; {{ d.status }}</span>
+                {% elif dst_low == 'connecting' %}
+                  <span class="status-listening">{{ d.status }}</span>
+                {% elif dst_low.startswith('waiting') or dst_low == 'reconnecting' %}
+                  <span class="status-waiting">{{ d.status }}</span>
+                {% else %}
+                  <span class="status-stopped">{{ d.status }}</span>
+                {% endif %}
+                {% if d.bitrate or d.fps %}
+                  <br><small>{{ d.bitrate }}{% if d.fps %} &middot; {{ d.fps }} fps{% endif %}</small>
+                {% endif %}
+                {% if d.retries and d.retries > 0 %}
+                  <br><small>Retries: {{ d.retries }}</small>
+                {% endif %}
+                {% if d.dropped and d.dropped > 0 %}
+                  <br><small>Dropped: {{ d.dropped }}</small>
+                {% endif %}
+                {% if d.last_error %}
+                  <br><span class="err">{{ d.last_error }}</span>
+                {% endif %}
+            </td>
+            <td>
+                <a href="/restream/{{ r.id }}/dest/{{ d.id }}/toggle">{{ "Pause" if d.enabled else "Start" }}</a> |
+                <a href="/restream/{{ r.id }}/dest/{{ d.id }}/restart">Restart</a> |
+                <a href="/restream/{{ r.id }}/dest/{{ d.id }}/delete" onclick="return confirm('Remove this destination?');">Delete</a>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="3" class="muted">No destinations yet. Add one below — even while OBS is live!</td></tr>
+        {% endfor %}
+        <tr>
+            <td colspan="3" bgcolor="#fafafa">
+                <form method="post" action="/restream/{{ r.id }}/dest/add" style="margin:0;">
+                    <strong>+ Add Live:</strong>
+                    <input name="name" size="12" placeholder="Name (e.g. YouTube)">
+                    <input name="url" size="56" class="mono" placeholder="rtmps://a.rtmp.youtube.com/live2/xxxx-xxxx" required>
+                    <input type="submit" value="Add &amp; Push Now">
+                    <span class="muted">(does not disconnect OBS)</span>
+                </form>
+            </td>
+        </tr>
+        </tbody>
+    </table>
+  </div>
+{% else %}
+  <p>No restream channels configured yet.</p>
+{% endfor %}
+
 </body>
 </html>

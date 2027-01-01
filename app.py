@@ -7,6 +7,8 @@ import threading
 import time
 import uuid
 import secrets
+import queue
+from urllib.parse import urlparse
 import psutil
 # Thư viện cho mã hóa
 from cryptography.fernet import Fernet, InvalidToken
@@ -27,10 +29,9 @@ BACKUP_FILE = "streams_backup.json" # File backup được mã hóa
 DEFAULT_PASS = "Admin@123"
 DEFAULT_RTMP_PORT = int(os.environ.get("RTMP_PORT", 1935))
 PROCESSES = {}
-RESTREAM_THREADS = {}
-RESTREAM_PROCS = {}
-RESTREAM_STATUS = {}
+RESTREAM_HUBS = {}
 RESTREAM_LOCK = threading.Lock()
+RESTREAM_FILE_LOCK = threading.Lock()
 
 # --- Setup ---
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
@@ -392,162 +393,635 @@ def automatic_restore_on_startup():
     except Exception as e:
         print(f"Error during automatic restore: {e}")
 
-# === Restream Ingest (Receive RTMP -> Push to multiple destinations, -c copy) ===
+# === Restream Ingest (Hot-swappable MPEG-TS Packet Hub, -c copy) ===
+
+TS_PACKET_SIZE = 188
+TS_READ_SIZE = TS_PACKET_SIZE * 32  # 6016 bytes per read
+DEST_QUEUE_MAX = 500                # ~3MB max buffer per destination (~2-4s at 6-10Mbps)
+_STREAM_EOF = object()
+
+def _guess_dest_name(url: str, fallback_idx: int = 1) -> str:
+    low = (url or "").lower()
+    if "youtube.com" in low or "youtu.be" in low:
+        return "YouTube"
+    if "facebook.com" in low or "fbcdn" in low:
+        return "Facebook"
+    if "twitch.tv" in low:
+        return "Twitch"
+    if "tiktok" in low:
+        return "TikTok"
+    if "kick.com" in low or "live-video.net" in low:
+        return "Kick"
+    try:
+        host = urlparse(url).hostname
+        if host:
+            return host
+    except Exception:
+        pass
+    return f"Dest {fallback_idx}"
+
+def _normalize_restream_item(r: dict) -> dict:
+    item = dict(r)
+    rid = str(item.get("id") or uuid.uuid4())
+    item["id"] = rid
+    item["name"] = (item.get("name") or "Restream").strip()
+    try:
+        item["port"] = int(item.get("port") or DEFAULT_RTMP_PORT)
+    except (TypeError, ValueError):
+        item["port"] = DEFAULT_RTMP_PORT
+    item["app_path"] = (item.get("app_path") or "live").strip("/") or "live"
+    item["stream_key"] = (item.get("stream_key") or "").strip()
+    item["enabled"] = bool(item.get("enabled", True))
+
+    norm_dests = []
+    if isinstance(item.get("destinations"), list):
+        for idx, d in enumerate(item["destinations"], start=1):
+            if isinstance(d, str):
+                url = d.strip()
+                if not url:
+                    continue
+                did = hashlib.md5(f"{rid}:{idx}:{url}".encode()).hexdigest()[:12]
+                norm_dests.append({
+                    "id": did,
+                    "name": _guess_dest_name(url, idx),
+                    "url": url,
+                    "enabled": True,
+                })
+            elif isinstance(d, dict):
+                url = str(d.get("url") or "").strip()
+                if not url:
+                    continue
+                did = str(d.get("id") or hashlib.md5(f"{rid}:{idx}:{url}".encode()).hexdigest()[:12])
+                name = str(d.get("name") or "").strip() or _guess_dest_name(url, idx)
+                norm_dests.append({
+                    "id": did,
+                    "name": name,
+                    "url": url,
+                    "enabled": bool(d.get("enabled", True)),
+                })
+    elif isinstance(item.get("dests"), list):
+        # Legacy v1 restreams.json migration (dests: list[str])
+        for idx, d in enumerate(item["dests"], start=1):
+            url = str(d or "").strip()
+            if not url:
+                continue
+            did = hashlib.md5(f"{rid}:{idx}:{url}".encode()).hexdigest()[:12]
+            norm_dests.append({
+                "id": did,
+                "name": _guess_dest_name(url, idx),
+                "url": url,
+                "enabled": True,
+            })
+
+    item["destinations"] = norm_dests
+    item.pop("dests", None)
+    return item
 
 def load_restreams():
-    if os.path.exists(RESTREAMS_FILE):
-        try:
-            with open(RESTREAMS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data if isinstance(data, list) else []
-        except json.JSONDecodeError:
-            return []
-    return []
+    with RESTREAM_FILE_LOCK:
+        if os.path.exists(RESTREAMS_FILE):
+            try:
+                with open(RESTREAMS_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        return [_normalize_restream_item(r) for r in data if isinstance(r, dict)]
+            except (json.JSONDecodeError, OSError):
+                return []
+        return []
 
 def save_restreams(data):
-    tmp = RESTREAMS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, RESTREAMS_FILE)
+    normalized = [_normalize_restream_item(r) for r in data]
+    with RESTREAM_FILE_LOCK:
+        tmp = RESTREAMS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(normalized, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, RESTREAMS_FILE)
 
-def _clean_dest_list(raw_text: str) -> list:
-    return [d.strip() for d in (raw_text or "").splitlines() if d.strip()]
+def _parse_initial_dests(raw_text: str, rid: str) -> list:
+    result = []
+    for idx, line in enumerate((raw_text or "").splitlines(), start=1):
+        txt = line.strip()
+        if not txt:
+            continue
+        if "|" in txt and not txt.lower().startswith(("rtmp://", "rtmps://", "srt://", "/")):
+            parts = txt.split("|", 1)
+            name = parts[0].strip() or _guess_dest_name(parts[1].strip(), idx)
+            url = parts[1].strip()
+        else:
+            url = txt
+            name = _guess_dest_name(url, idx)
+        if not url:
+            continue
+        result.append({
+            "id": str(uuid.uuid4())[:12],
+            "name": name,
+            "url": url,
+            "enabled": True,
+        })
+    return result
 
-def build_restream_cmd(info: dict) -> list:
+def _terminate_proc(proc, timeout: float = 2.0, close_stdin: bool = False):
+    if not proc:
+        return
+    if close_stdin and proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+def build_ingest_cmd(info: dict) -> list:
     port = int(info.get("port") or DEFAULT_RTMP_PORT)
     app_path = (info.get("app_path") or "live").strip("/") or "live"
     stream_key = (info.get("stream_key") or "").strip()
     ingest_url = f"rtmp://0.0.0.0:{port}/{app_path}/{stream_key}"
-    dests = [d.strip() for d in info.get("dests", []) if d.strip()]
-
-    cmd = [
+    return [
         "ffmpeg", "-hide_banner", "-loglevel", "warning",
-        "-progress", "pipe:1",
         "-listen", "1",
         "-i", ingest_url,
         "-c", "copy",
         "-map", "0:v", "-map", "0:a?",
+        "-f", "mpegts",
+        "-mpegts_flags", "+resend_headers",
+        "pipe:1",
     ]
-    if len(dests) == 1:
-        d = dests[0]
-        if d.lower().startswith("srt://"):
-            cmd += ["-f", "mpegts", d]
-        else:
-            cmd += ["-f", "flv", "-flvflags", "no_duration_filesize", d]
+
+def build_dest_cmd(url: str) -> list:
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "warning",
+        "-progress", "pipe:1",
+        "-fflags", "+genpts+discardcorrupt",
+        "-probesize", "500000",
+        "-analyzeduration", "1500000",
+        "-i", "pipe:0",
+        "-c", "copy",
+        "-map", "0:v", "-map", "0:a?",
+    ]
+    if url.lower().startswith("srt://"):
+        cmd += ["-f", "mpegts", url]
     else:
-        slaves = []
-        for d in dests:
-            if d.lower().startswith("srt://"):
-                slaves.append(f"[f=mpegts:onfail=ignore]{d}")
-            else:
-                slaves.append(f"[f=flv:flvflags=no_duration_filesize:onfail=ignore]{d}")
-        cmd += ["-f", "tee", "|".join(slaves)]
+        cmd += ["-f", "flv", "-flvflags", "no_duration_filesize", url]
     return cmd
 
-def stop_restream_proc(rid: str):
-    with RESTREAM_LOCK:
-        proc = RESTREAM_PROCS.pop(rid, None)
-    if proc and proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
 
-def restream_loop(rid: str):
-    while True:
-        items = load_restreams()
-        info = next((r for r in items if r["id"] == rid), None)
-        if not info or not info.get("enabled", True):
-            RESTREAM_STATUS[rid] = {"state": "Stopped", "last_error": "", "bitrate": "", "fps": ""}
-            break
+class DestWorker:
+    """Independent per-destination FFmpeg writer reading from a bounded non-blocking queue."""
 
-        dests = [d.strip() for d in info.get("dests", []) if d.strip()]
-        if not dests:
-            RESTREAM_STATUS[rid] = {"state": "No destinations", "last_error": "Chưa có URL đích nào", "bitrate": "", "fps": ""}
-            time.sleep(2)
-            continue
-
-        cmd = build_restream_cmd(info)
-        RESTREAM_STATUS[rid] = {"state": "Listening", "last_error": "", "bitrate": "", "fps": ""}
-        print(f"[Restream {rid}] Listening on port {info.get('port')} /{info.get('app_path')}/{info.get('stream_key')} -> {len(dests)} dest(s)")
-
-        err_lines = []
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-            )
-            with RESTREAM_LOCK:
-                RESTREAM_PROCS[rid] = proc
-
-            def _read_stderr(pipe):
-                try:
-                    for line in pipe:
-                        txt = line.strip()
-                        if txt:
-                            err_lines.append(txt)
-                            if len(err_lines) > 5:
-                                err_lines.pop(0)
-                            print(f"[Restream {rid}] {txt}")
-                except Exception:
-                    pass
-
-            threading.Thread(target=_read_stderr, args=(proc.stderr,), daemon=True).start()
-
-            fps_val = ""
-            br_val = ""
-            if proc.stdout is not None:
-                for line in proc.stdout:
-                    line = line.strip()
-                    if line.startswith("fps="):
-                        fps_val = line.split("=", 1)[1].strip()
-                    elif line.startswith("bitrate="):
-                        br_val = line.split("=", 1)[1].strip()
-                    elif line.startswith("progress="):
-                        RESTREAM_STATUS[rid] = {
-                            "state": "Live",
-                            "last_error": err_lines[-1] if err_lines else "",
-                            "bitrate": br_val,
-                            "fps": fps_val,
-                        }
-            proc.wait()
-        except Exception as exc:
-            err_lines.append(str(exc))
-            print(f"[Restream {rid}] Error: {exc}")
-        finally:
-            with RESTREAM_LOCK:
-                RESTREAM_PROCS.pop(rid, None)
-
-        # Re-check if still enabled before auto-restarting listener
-        items_after = load_restreams()
-        info_after = next((r for r in items_after if r["id"] == rid), None)
-        if not info_after or not info_after.get("enabled", True):
-            RESTREAM_STATUS[rid] = {"state": "Stopped", "last_error": "", "bitrate": "", "fps": ""}
-            break
-
-        RESTREAM_STATUS[rid] = {
-            "state": "Waiting (reconnect)",
-            "last_error": err_lines[-1] if err_lines else "",
+    def __init__(self, hub: "RestreamHub", dest_info: dict):
+        self.hub = hub
+        self.id = dest_info["id"]
+        self.name = dest_info["name"]
+        self.url = dest_info["url"]
+        self.enabled = bool(dest_info.get("enabled", True))
+        self.queue = queue.Queue(maxsize=DEST_QUEUE_MAX)
+        self.stop_event = threading.Event()
+        self.restart_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self.proc = None
+        self.dropped_chunks = 0
+        self.status = {
+            "state": "Waiting for stream" if self.enabled else "Paused",
+            "last_error": "",
             "bitrate": "",
             "fps": "",
+            "retries": 0,
+            "dropped": 0,
         }
-        time.sleep(1)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        if self.enabled:
+            self.thread.start()
 
-    with RESTREAM_LOCK:
-        RESTREAM_THREADS.pop(rid, None)
-
-def start_restream_thread(rid: str):
-    with RESTREAM_LOCK:
-        t = RESTREAM_THREADS.get(rid)
-        if t and t.is_alive():
+    def push(self, item):
+        if not self.enabled or self.stop_event.is_set():
             return
-        t = threading.Thread(target=restream_loop, args=(rid,), daemon=True)
-        RESTREAM_THREADS[rid] = t
-        t.start()
+        if item is _STREAM_EOF:
+            try:
+                self.queue.put_nowait(_STREAM_EOF)
+            except queue.Full:
+                try:
+                    self.queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self.queue.put_nowait(_STREAM_EOF)
+                except queue.Full:
+                    pass
+            return
+        try:
+            self.queue.put_nowait(item)
+        except queue.Full:
+            # Drop oldest chunk so slow/dead destination never stalls ingest or siblings
+            try:
+                self.queue.get_nowait()
+                self.dropped_chunks += 1
+            except queue.Empty:
+                pass
+            try:
+                self.queue.put_nowait(item)
+            except queue.Full:
+                pass
+
+    def _drain_queue(self):
+        while True:
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _set_status(self, **kwargs):
+        st = dict(self.status)
+        st.update(kwargs)
+        st["dropped"] = self.dropped_chunks
+        self.status = st
+
+    def request_restart(self):
+        self.restart_event.set()
+        with self._proc_lock:
+            proc = self.proc
+        if proc:
+            _terminate_proc(proc, timeout=1.5, close_stdin=False)
+
+    def stop(self, pause: bool = False):
+        self.stop_event.set()
+        with self._proc_lock:
+            proc = self.proc
+            self.proc = None
+        if proc:
+            # Gently close stdin first so output container flushes cleanly when pausing/deleting live
+            _terminate_proc(proc, timeout=2.0, close_stdin=True)
+        try:
+            self.queue.put_nowait(_STREAM_EOF)
+        except Exception:
+            pass
+        if self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join(timeout=3.0)
+        self._set_status(state="Paused" if pause else "Stopped", bitrate="", fps="")
+
+    def _run(self):
+        backoff = 2.0
+        retries = 0
+        while not self.stop_event.is_set():
+            if not self.hub.live:
+                self._set_status(state="Waiting for stream", bitrate="", fps="", retries=retries)
+                self.hub.live_event.wait(timeout=0.5)
+                continue
+
+            self.restart_event.clear()
+            if retries > 0:
+                self._drain_queue()
+            cmd = build_dest_cmd(self.url)
+            self._set_status(state="Connecting", bitrate="", fps="", retries=retries)
+            print(f"[Restream {self.hub.rid} -> {self.name}] Starting push to {self.url}")
+
+            err_lines = []
+            proc = None
+            stream_ended = False
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                )
+                with self._proc_lock:
+                    if self.stop_event.is_set():
+                        _terminate_proc(proc, timeout=1.0, close_stdin=True)
+                        break
+                    self.proc = proc
+
+                def _read_stderr(pipe):
+                    try:
+                        for raw in pipe:
+                            txt = raw.decode("utf-8", errors="replace").strip()
+                            if txt:
+                                err_lines.append(txt)
+                                if len(err_lines) > 5:
+                                    err_lines.pop(0)
+                                print(f"[Restream {self.hub.rid} -> {self.name}] {txt}")
+                    except Exception:
+                        pass
+
+                def _read_progress(pipe):
+                    fps_val = ""
+                    br_val = ""
+                    try:
+                        for raw in pipe:
+                            line = raw.decode("utf-8", errors="replace").strip()
+                            if line.startswith("fps="):
+                                fps_val = line.split("=", 1)[1].strip()
+                            elif line.startswith("bitrate="):
+                                br_val = line.split("=", 1)[1].strip()
+                            elif line.startswith("progress="):
+                                nonlocal backoff, retries
+                                backoff = 2.0
+                                retries = 0
+                                self._set_status(
+                                    state="Live",
+                                    last_error=err_lines[-1] if err_lines else "",
+                                    bitrate=br_val,
+                                    fps=fps_val,
+                                    retries=0,
+                                )
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_read_stderr, args=(proc.stderr,), daemon=True).start()
+                threading.Thread(target=_read_progress, args=(proc.stdout,), daemon=True).start()
+
+                while not self.stop_event.is_set() and not self.restart_event.is_set():
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        chunk = self.queue.get(timeout=0.5)
+                    except queue.Empty:
+                        if not self.hub.live:
+                            stream_ended = True
+                            break
+                        continue
+                    if chunk is _STREAM_EOF:
+                        stream_ended = True
+                        break
+                    try:
+                        proc.stdin.write(chunk)
+                    except (BrokenPipeError, OSError, ValueError) as exc:
+                        err_lines.append(str(exc))
+                        break
+            except Exception as exc:
+                err_lines.append(str(exc))
+                print(f"[Restream {self.hub.rid} -> {self.name}] Error: {exc}")
+            finally:
+                with self._proc_lock:
+                    if self.proc is proc:
+                        self.proc = None
+                if proc:
+                    _terminate_proc(proc, timeout=2.0, close_stdin=stream_ended or self.stop_event.is_set())
+
+            if self.stop_event.is_set():
+                break
+            if stream_ended or not self.hub.live:
+                self._set_status(state="Waiting for stream", bitrate="", fps="")
+                continue
+            if self.restart_event.is_set():
+                backoff = 2.0
+                continue
+
+            retries += 1
+            last_err = err_lines[-1] if err_lines else "Connection lost"
+            self._set_status(state="Reconnecting", last_error=last_err, bitrate="", fps="", retries=retries)
+            # Sleep in small slices so stop/restart reacts immediately
+            end_sleep = time.monotonic() + backoff
+            while time.monotonic() < end_sleep and not self.stop_event.is_set() and not self.restart_event.is_set() and self.hub.live:
+                time.sleep(0.2)
+            backoff = min(backoff * 2.0, 15.0)
+
+
+class RestreamHub:
+    """Single RTMP listener fanning out packet-aligned MPEG-TS to hot-swappable DestWorkers."""
+
+    def __init__(self, info: dict):
+        self.rid = info["id"]
+        self.info = info
+        self.lock = threading.Lock()
+        self.dests = {}
+        self.stop_event = threading.Event()
+        self.live_event = threading.Event()
+        self.live = False
+        self._proc_lock = threading.Lock()
+        self.ingest_proc = None
+        self.status = {"state": "Starting", "last_error": "", "bitrate": "", "fps": ""}
+        self._sync_destinations(info.get("destinations", []))
+        self.thread = threading.Thread(target=self._ingest_loop, daemon=True)
+        self.thread.start()
+
+    def _sync_destinations(self, dest_list: list):
+        with self.lock:
+            for d in dest_list:
+                self.dests[d["id"]] = DestWorker(self, d)
+
+    def add_or_replace_dest(self, dest_info: dict):
+        did = dest_info["id"]
+        with self.lock:
+            old = self.dests.pop(did, None)
+        if old:
+            old.stop(pause=not dest_info.get("enabled", True))
+        worker = DestWorker(self, dest_info)
+        with self.lock:
+            self.dests[did] = worker
+
+    def toggle_dest(self, dest_info: dict):
+        self.add_or_replace_dest(dest_info)
+
+    def restart_dest(self, did: str):
+        with self.lock:
+            worker = self.dests.get(did)
+        if worker and worker.enabled:
+            worker.request_restart()
+
+    def remove_dest(self, did: str):
+        with self.lock:
+            worker = self.dests.pop(did, None)
+        if worker:
+            worker.stop(pause=False)
+
+    def get_dest_statuses(self) -> dict:
+        with self.lock:
+            return {did: dict(w.status) for did, w in self.dests.items()}
+
+    def _broadcast(self, chunk):
+        with self.lock:
+            workers = list(self.dests.values())
+        for w in workers:
+            w.push(chunk)
+
+    def restart_ingest_only(self, new_info: dict):
+        self.info = new_info
+        with self._proc_lock:
+            proc = self.ingest_proc
+        if proc:
+            _terminate_proc(proc, timeout=2.0, close_stdin=False)
+
+    def stop(self):
+        self.stop_event.set()
+        self.live = False
+        self.live_event.clear()
+        with self._proc_lock:
+            proc = self.ingest_proc
+            self.ingest_proc = None
+        if proc:
+            _terminate_proc(proc, timeout=2.0, close_stdin=False)
+        if self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join(timeout=3.0)
+        with self.lock:
+            workers = list(self.dests.values())
+            self.dests.clear()
+        for w in workers:
+            w.stop(pause=True)
+        self.status = {"state": "Stopped", "last_error": "", "bitrate": "", "fps": ""}
+
+    def _ingest_loop(self):
+        while not self.stop_event.is_set():
+            items = load_restreams()
+            info = next((r for r in items if r["id"] == self.rid), None)
+            if not info or not info.get("enabled", True):
+                self.status = {"state": "Stopped", "last_error": "", "bitrate": "", "fps": ""}
+                break
+            self.info = info
+
+            cmd = build_ingest_cmd(info)
+            self.live = False
+            self.live_event.clear()
+            self.status = {"state": "Listening", "last_error": "", "bitrate": "", "fps": ""}
+            print(f"[Restream {self.rid}] Listening on port {info['port']} /{info['app_path']}/{info['stream_key']}")
+
+            err_lines = []
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                )
+                with self._proc_lock:
+                    if self.stop_event.is_set():
+                        _terminate_proc(proc, timeout=1.0)
+                        break
+                    self.ingest_proc = proc
+
+                def _read_stderr(pipe):
+                    try:
+                        for raw in pipe:
+                            txt = raw.decode("utf-8", errors="replace").strip()
+                            if txt:
+                                err_lines.append(txt)
+                                if len(err_lines) > 5:
+                                    err_lines.pop(0)
+                                print(f"[Restream {self.rid}] {txt}")
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_read_stderr, args=(proc.stderr,), daemon=True).start()
+
+                fd = proc.stdout.fileno()
+                carry = bytearray()
+                win_bytes = 0
+                win_start = time.monotonic()
+
+                while not self.stop_event.is_set():
+                    try:
+                        data = os.read(fd, TS_READ_SIZE)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+
+                    if not self.live:
+                        self.live = True
+                        self.live_event.set()
+                        win_start = time.monotonic()
+                        win_bytes = 0
+                        self.status = {
+                            "state": "Live",
+                            "last_error": err_lines[-1] if err_lines else "",
+                            "bitrate": "",
+                            "fps": "",
+                        }
+
+                    win_bytes += len(data)
+                    carry.extend(data)
+
+                    # Align strictly to 188-byte MPEG-TS packet sync byte (0x47)
+                    if carry and carry[0] != 0x47:
+                        sync_pos = carry.find(b"\x47")
+                        if sync_pos == -1:
+                            carry.clear()
+                        else:
+                            del carry[:sync_pos]
+
+                    aligned_len = (len(carry) // TS_PACKET_SIZE) * TS_PACKET_SIZE
+                    if aligned_len > 0:
+                        chunk = bytes(carry[:aligned_len])
+                        del carry[:aligned_len]
+                        self._broadcast(chunk)
+
+                    now = time.monotonic()
+                    dt = now - win_start
+                    if dt >= 1.0:
+                        kbps = (win_bytes * 8.0) / dt / 1000.0
+                        self.status = {
+                            "state": "Live",
+                            "last_error": err_lines[-1] if err_lines else "",
+                            "bitrate": f"{kbps:.0f} kbps",
+                            "fps": "",
+                        }
+                        win_bytes = 0
+                        win_start = now
+
+                proc.wait()
+            except Exception as exc:
+                err_lines.append(str(exc))
+                print(f"[Restream {self.rid}] Ingest error: {exc}")
+            finally:
+                self.live = False
+                self.live_event.clear()
+                self._broadcast(_STREAM_EOF)
+                with self._proc_lock:
+                    if self.ingest_proc is proc:
+                        self.ingest_proc = None
+                if proc:
+                    _terminate_proc(proc, timeout=1.5)
+
+            if self.stop_event.is_set():
+                break
+
+            items_after = load_restreams()
+            info_after = next((r for r in items_after if r["id"] == self.rid), None)
+            if not info_after or not info_after.get("enabled", True):
+                self.status = {"state": "Stopped", "last_error": "", "bitrate": "", "fps": ""}
+                break
+
+            self.status = {
+                "state": "Waiting (reconnect)",
+                "last_error": err_lines[-1] if err_lines else "",
+                "bitrate": "",
+                "fps": "",
+            }
+            time.sleep(1)
+
+        with RESTREAM_LOCK:
+            if RESTREAM_HUBS.get(self.rid) is self:
+                RESTREAM_HUBS.pop(self.rid, None)
+
+def ensure_restream_hub(rid: str):
+    items = load_restreams()
+    info = next((r for r in items if r["id"] == rid), None)
+    if not info or not info.get("enabled", True):
+        return None
+    with RESTREAM_LOCK:
+        hub = RESTREAM_HUBS.get(rid)
+        if hub and hub.thread.is_alive() and not hub.stop_event.is_set():
+            return hub
+        hub = RestreamHub(info)
+        RESTREAM_HUBS[rid] = hub
+        return hub
+
+def stop_restream_hub(rid: str):
+    with RESTREAM_LOCK:
+        hub = RESTREAM_HUBS.pop(rid, None)
+    if hub:
+        hub.stop()
 
 @app.route("/restream", methods=["GET", "POST"])
 def restream_page():
@@ -559,7 +1033,6 @@ def restream_page():
         port_raw = request.form.get("port", str(DEFAULT_RTMP_PORT)).strip()
         app_path = (request.form.get("app_path", "live").strip().strip("/") or "live")
         stream_key = request.form.get("stream_key", "").strip() or secrets.token_urlsafe(12)
-        dests = _clean_dest_list(request.form.get("destinations", ""))
 
         try:
             port = int(port_raw)
@@ -569,35 +1042,43 @@ def restream_page():
             flash("Invalid RTMP port (1-65535).", "danger")
             return redirect(url_for("restream_page"))
 
-        if not name or not dests:
-            flash("Name and at least 1 destination URL are required.", "danger")
+        if not name:
+            flash("Channel name is required.", "danger")
             return redirect(url_for("restream_page"))
 
         items = load_restreams()
-        # Warn if same port already has an active listener
         if any(int(r.get("port", 0)) == port and r.get("enabled", True) for r in items):
             flash(f"Warning: port {port} is already used by another enabled restream. Use a different port for each simultaneous channel.", "warning")
 
         rid = str(uuid.uuid4())
+        destinations = _parse_initial_dests(request.form.get("destinations", ""), rid)
         info = {
             "id": rid,
             "name": name,
             "port": port,
             "app_path": app_path,
             "stream_key": stream_key,
-            "dests": dests,
+            "destinations": destinations,
             "enabled": True,
         }
         items.append(info)
         save_restreams(items)
-        start_restream_thread(rid)
-        flash(f"Restream '{name}' created and listening on port {port}!", "success")
+        ensure_restream_hub(rid)
+        flash(f"Restream '{name}' created and listening on port {port} with {len(destinations)} destination(s)!", "success")
         return redirect(url_for("restream_page"))
 
     host = request.host.split(":")[0]
     rows = []
     for r in load_restreams():
-        st = RESTREAM_STATUS.get(r["id"], {"state": "Stopped" if not r.get("enabled", True) else "Starting", "last_error": "", "bitrate": "", "fps": ""})
+        with RESTREAM_LOCK:
+            hub = RESTREAM_HUBS.get(r["id"])
+        if hub:
+            st = hub.status
+            dest_statuses = hub.get_dest_statuses()
+        else:
+            st = {"state": "Stopped" if not r.get("enabled", True) else "Starting", "last_error": "", "bitrate": "", "fps": ""}
+            dest_statuses = {}
+
         app_path = (r.get("app_path") or "live").strip("/") or "live"
         r_view = dict(r)
         r_view["status"] = st["state"]
@@ -606,6 +1087,27 @@ def restream_page():
         r_view["fps"] = st.get("fps", "")
         r_view["server_url"] = f"rtmp://{host}:{r.get('port', DEFAULT_RTMP_PORT)}/{app_path}"
         r_view["full_url"] = f"rtmp://{host}:{r.get('port', DEFAULT_RTMP_PORT)}/{app_path}/{r.get('stream_key', '')}"
+
+        dest_views = []
+        for d in r.get("destinations", []):
+            dv = dict(d)
+            dst = dest_statuses.get(d["id"])
+            if dst:
+                dv["status"] = dst["state"]
+                dv["last_error"] = dst.get("last_error", "")
+                dv["bitrate"] = dst.get("bitrate", "")
+                dv["fps"] = dst.get("fps", "")
+                dv["retries"] = dst.get("retries", 0)
+                dv["dropped"] = dst.get("dropped", 0)
+            else:
+                dv["status"] = "Paused" if not d.get("enabled", True) else "Waiting for stream"
+                dv["last_error"] = ""
+                dv["bitrate"] = ""
+                dv["fps"] = ""
+                dv["retries"] = 0
+                dv["dropped"] = 0
+            dest_views.append(dv)
+        r_view["destinations"] = dest_views
         rows.append(r_view)
 
     return render_template("restream.html", restreams=rows, default_port=DEFAULT_RTMP_PORT)
@@ -620,22 +1122,153 @@ def restream_update(rid):
         flash("Restream not found.", "danger")
         return redirect(url_for("restream_page"))
 
-    dests = _clean_dest_list(request.form.get("destinations", ""))
-    if not dests:
-        flash("At least 1 destination URL is required.", "danger")
-        return redirect(url_for("restream_page"))
-    item["dests"] = dests
+    old_cfg = (item["port"], item["app_path"], item["stream_key"])
+    new_name = request.form.get("name", "").strip()
+    if new_name:
+        item["name"] = new_name
     new_key = request.form.get("stream_key", "").strip()
     if new_key:
         item["stream_key"] = new_key
+    new_app = request.form.get("app_path", "").strip().strip("/")
+    if new_app:
+        item["app_path"] = new_app
     port_raw = request.form.get("port", "").strip()
     if port_raw.isdigit() and 1 <= int(port_raw) <= 65535:
         item["port"] = int(port_raw)
+
     save_restreams(items)
-    stop_restream_proc(rid)
+    new_cfg = (item["port"], item["app_path"], item["stream_key"])
     if item.get("enabled", True):
-        start_restream_thread(rid)
-    flash(f"Updated '{item['name']}' and restarted listener.", "success")
+        with RESTREAM_LOCK:
+            hub = RESTREAM_HUBS.get(rid)
+        if not hub:
+            ensure_restream_hub(rid)
+        elif new_cfg != old_cfg:
+            hub.restart_ingest_only(item)
+            flash(f"Updated ingest settings for '{item['name']}' (listener restarted).", "warning")
+            return redirect(url_for("restream_page"))
+    flash(f"Updated '{item['name']}' without disconnecting live stream.", "success")
+    return redirect(url_for("restream_page"))
+
+@app.route("/restream/<rid>/dest/add", methods=["POST"])
+def restream_dest_add(rid):
+    if not session.get("logged"):
+        return redirect("/login")
+    items = load_restreams()
+    item = next((r for r in items if r["id"] == rid), None)
+    if not item:
+        flash("Restream not found.", "danger")
+        return redirect(url_for("restream_page"))
+
+    url = request.form.get("url", "").strip()
+    if not url:
+        flash("Destination URL is required.", "danger")
+        return redirect(url_for("restream_page"))
+    name = request.form.get("name", "").strip() or _guess_dest_name(url, len(item["destinations"]) + 1)
+    dest_info = {
+        "id": str(uuid.uuid4())[:12],
+        "name": name,
+        "url": url,
+        "enabled": True,
+    }
+    item["destinations"].append(dest_info)
+    save_restreams(items)
+
+    with RESTREAM_LOCK:
+        hub = RESTREAM_HUBS.get(rid)
+    if hub:
+        hub.add_or_replace_dest(dest_info)
+    elif item.get("enabled", True):
+        ensure_restream_hub(rid)
+
+    flash(f"Added destination '{name}' live (OBS not disconnected).", "success")
+    return redirect(url_for("restream_page"))
+
+@app.route("/restream/<rid>/dest/<did>/update", methods=["POST"])
+def restream_dest_update(rid, did):
+    if not session.get("logged"):
+        return redirect("/login")
+    items = load_restreams()
+    item = next((r for r in items if r["id"] == rid), None)
+    if not item:
+        flash("Restream not found.", "danger")
+        return redirect(url_for("restream_page"))
+    dest = next((d for d in item["destinations"] if d["id"] == did), None)
+    if not dest:
+        flash("Destination not found.", "danger")
+        return redirect(url_for("restream_page"))
+
+    old_url = dest["url"]
+    url = request.form.get("url", "").strip()
+    if not url:
+        flash("Destination URL is required.", "danger")
+        return redirect(url_for("restream_page"))
+    dest["name"] = request.form.get("name", "").strip() or _guess_dest_name(url)
+    dest["url"] = url
+    save_restreams(items)
+
+    with RESTREAM_LOCK:
+        hub = RESTREAM_HUBS.get(rid)
+    if hub:
+        if url != old_url:
+            hub.add_or_replace_dest(dest)
+            flash(f"Updated destination '{dest['name']}' live (only this destination restarted).", "success")
+            return redirect(url_for("restream_page"))
+        else:
+            with hub.lock:
+                worker = hub.dests.get(did)
+                if worker:
+                    worker.name = dest["name"]
+    flash(f"Renamed destination '{dest['name']}' without interrupting live push.", "success")
+    return redirect(url_for("restream_page"))
+
+@app.route("/restream/<rid>/dest/<did>/toggle")
+def restream_dest_toggle(rid, did):
+    if not session.get("logged"):
+        return redirect("/login")
+    items = load_restreams()
+    item = next((r for r in items if r["id"] == rid), None)
+    if not item:
+        return redirect(url_for("restream_page"))
+    dest = next((d for d in item["destinations"] if d["id"] == did), None)
+    if not dest:
+        return redirect(url_for("restream_page"))
+
+    dest["enabled"] = not dest.get("enabled", True)
+    save_restreams(items)
+    with RESTREAM_LOCK:
+        hub = RESTREAM_HUBS.get(rid)
+    if hub:
+        hub.toggle_dest(dest)
+    state_txt = "Started" if dest["enabled"] else "Paused"
+    flash(f"{state_txt} destination '{dest['name']}' (OBS & other destinations uninterrupted).", "info")
+    return redirect(url_for("restream_page"))
+
+@app.route("/restream/<rid>/dest/<did>/restart")
+def restream_dest_restart(rid, did):
+    if not session.get("logged"):
+        return redirect("/login")
+    with RESTREAM_LOCK:
+        hub = RESTREAM_HUBS.get(rid)
+    if hub:
+        hub.restart_dest(did)
+    flash("Destination restarted (OBS & other destinations uninterrupted).", "info")
+    return redirect(url_for("restream_page"))
+
+@app.route("/restream/<rid>/dest/<did>/delete")
+def restream_dest_delete(rid, did):
+    if not session.get("logged"):
+        return redirect("/login")
+    items = load_restreams()
+    item = next((r for r in items if r["id"] == rid), None)
+    if item:
+        item["destinations"] = [d for d in item["destinations"] if d["id"] != did]
+        save_restreams(items)
+    with RESTREAM_LOCK:
+        hub = RESTREAM_HUBS.get(rid)
+    if hub:
+        hub.remove_dest(did)
+    flash("Destination removed live (OBS & other destinations uninterrupted).", "info")
     return redirect(url_for("restream_page"))
 
 @app.route("/restream/toggle/<rid>")
@@ -648,10 +1281,10 @@ def restream_toggle(rid):
         item["enabled"] = not item.get("enabled", True)
         save_restreams(items)
         if item["enabled"]:
-            start_restream_thread(rid)
+            ensure_restream_hub(rid)
             flash(f"Started restream '{item['name']}'.", "success")
         else:
-            stop_restream_proc(rid)
+            stop_restream_hub(rid)
             flash(f"Paused restream '{item['name']}'.", "info")
     return redirect(url_for("restream_page"))
 
@@ -659,8 +1292,8 @@ def restream_toggle(rid):
 def restream_restart(rid):
     if not session.get("logged"):
         return redirect("/login")
-    stop_restream_proc(rid)
-    start_restream_thread(rid)
+    stop_restream_hub(rid)
+    ensure_restream_hub(rid)
     flash("Restream listener restarted.", "info")
     return redirect(url_for("restream_page"))
 
@@ -670,15 +1303,14 @@ def restream_delete(rid):
         return redirect("/login")
     items = [r for r in load_restreams() if r["id"] != rid]
     save_restreams(items)
-    stop_restream_proc(rid)
-    RESTREAM_STATUS.pop(rid, None)
+    stop_restream_hub(rid)
     flash("Restream deleted.", "info")
     return redirect(url_for("restream_page"))
 
 def restore_restreams_on_startup():
     for r in load_restreams():
         if r.get("enabled", True):
-            start_restream_thread(r["id"])
+            ensure_restream_hub(r["id"])
 
 restore_restreams_on_startup()
 
