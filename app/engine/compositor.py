@@ -57,7 +57,10 @@ class MasterCompositor:
 
     def build_command(self) -> list[str]:
         settings = get_settings()
-        is_live = state_hub.snapshot.on_air_state == "LIVE_OVERRIDE"
+        is_live = (
+            state_hub.snapshot.on_air_state == "LIVE_OVERRIDE"
+            or (state_hub.snapshot.on_air_state == "RELAY" and state_hub.snapshot.relay_use_live_logo)
+        )
         with db_session() as db:
             w = int(get_setting(db, "master_width", settings.master_width))
             h = int(get_setting(db, "master_height", settings.master_height))

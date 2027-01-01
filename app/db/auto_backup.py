@@ -22,6 +22,7 @@ from app.db.models import (
     Destination,
     LiveSlot,
     MediaAsset,
+    RelaySource,
     RundownItem,
     Setting,
 )
@@ -131,6 +132,20 @@ def export_full_state(session) -> dict[str, Any]:
             }
             for i in session.execute(select(AdBlockItem).order_by(AdBlockItem.id)).scalars().all()
         ],
+        "relay_sources": [
+            {
+                "id": rs.id,
+                "name": rs.name,
+                "source_url": rs.source_url,
+                "protocol": rs.protocol,
+                "user_agent": rs.user_agent,
+                "referer": rs.referer,
+                "use_live_logo": rs.use_live_logo,
+                "auto_reconnect": rs.auto_reconnect,
+                "is_enabled": rs.is_enabled,
+            }
+            for rs in session.execute(select(RelaySource).order_by(RelaySource.id)).scalars().all()
+        ],
         "rundown_items": [
             {
                 "id": r.id,
@@ -141,6 +156,7 @@ def export_full_state(session) -> dict[str, Any]:
                 "ad_block_id": r.ad_block_id,
                 "live_slot_id": r.live_slot_id,
                 "cg_template_id": r.cg_template_id,
+                "relay_source_id": r.relay_source_id,
                 "start_mode": r.start_mode,
                 "scheduled_at": r.scheduled_at.isoformat() if r.scheduled_at else None,
                 "planned_duration_ms": r.planned_duration_ms,
@@ -167,6 +183,7 @@ def _restore_full_state(session, snapshot: dict[str, Any]) -> dict[str, int]:
     for model, key in (
         (MediaAsset, "media_assets"),
         (LiveSlot, "live_slots"),
+        (RelaySource, "relay_sources"),
         (AdBlock, "ad_blocks"),
         (AdBlockItem, "ad_block_items"),
         (CgTemplate, "cg_templates"),

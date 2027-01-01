@@ -33,6 +33,11 @@ def init_engine(db_path: str | None = None):
     event.listen(_engine, "connect", _configure_sqlite)
     _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False, expire_on_commit=False)
     Base.metadata.create_all(bind=_engine)
+    # Safe lightweight column migration for existing SQLite databases
+    with _engine.begin() as conn:
+        cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(rundown_items)").fetchall()}
+        if "relay_source_id" not in cols:
+            conn.exec_driver_sql("ALTER TABLE rundown_items ADD COLUMN relay_source_id INTEGER")
     return _engine
 
 

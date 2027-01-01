@@ -63,6 +63,11 @@ def live_page(request: Request, user: User | None = Depends(get_optional_user)):
     return _render(request, "live_ingest.html", user, "live")
 
 
+@router.get("/relay", response_class=HTMLResponse)
+def relay_page(request: Request, user: User | None = Depends(get_optional_user)):
+    return _render(request, "relay.html", user, "relay")
+
+
 @router.get("/destinations", response_class=HTMLResponse)
 def destinations_page(request: Request, user: User | None = Depends(get_optional_user)):
     return _render(request, "destinations.html", user, "destinations")

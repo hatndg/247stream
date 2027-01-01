@@ -13,12 +13,15 @@ from app.db.database import db_session, get_setting
 
 @dataclass
 class SourceSpec:
-    kind: str  # slate | file | url | live
+    kind: str  # slate | file | url | live | relay
     path: str = ""
     title: str = "Slate"
     in_ms: int = 0
     out_ms: int | None = None
     max_duration_sec: float | None = None
+    user_agent: str = ""
+    referer: str = ""
+    has_audio: bool = True
 
 
 class GaplessSwitcher:
@@ -68,7 +71,10 @@ class GaplessSwitcher:
                 .replace("%", "\\%")
             )
 
-        cmd = [settings.ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-re"]
+        cmd = [settings.ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
+        # Use -re only for local files/slate; live RTMP/RTSP/HLS relay streams arrive in real time
+        if spec.kind not in ("live", "relay"):
+            cmd.append("-re")
 
         if spec.kind == "slate" or not spec.path:
             safe_t = _esc_dt(slate_title)
@@ -131,13 +137,30 @@ class GaplessSwitcher:
             if spec.max_duration_sec:
                 cmd += ["-t", f"{spec.max_duration_sec:.2f}"]
         else:
+            low_path = spec.path.lower()
             if spec.in_ms and spec.in_ms > 0 and spec.kind == "file":
                 cmd += ["-ss", f"{spec.in_ms / 1000:.3f}"]
-            if spec.kind in ("url", "live"):
+            if spec.kind in ("url", "live", "relay"):
                 cmd += ["-fflags", "+genpts+discardcorrupt"]
-                if spec.path.startswith("rtmp"):
+                if low_path.startswith("rtsp://"):
+                    cmd += ["-rtsp_transport", "tcp", "-timeout", "5000000"]
+                elif low_path.startswith(("rtmp://", "rtmps://")):
                     cmd += ["-rw_timeout", "5000000"]
+                elif low_path.startswith(("http://", "https://")):
+                    cmd += [
+                        "-reconnect", "1",
+                        "-reconnect_streamed", "1",
+                        "-reconnect_delay_max", "5",
+                        "-rw_timeout", "8000000",
+                    ]
+                    if spec.user_agent:
+                        cmd += ["-user_agent", spec.user_agent]
+                    if spec.referer:
+                        cmd += ["-headers", f"Referer: {spec.referer}\r\n"]
             cmd += ["-i", spec.path]
+            if not spec.has_audio:
+                cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+                cmd += ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
             if spec.out_ms and spec.out_ms > spec.in_ms and spec.kind == "file":
                 cmd += ["-t", f"{(spec.out_ms - spec.in_ms) / 1000:.3f}"]
             elif spec.max_duration_sec:

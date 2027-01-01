@@ -12,8 +12,21 @@
           <option value="media">Video / Chương trình (MAM)</option>
           <option value="ad_block">Block quảng cáo (Traffic / SCTE-35)</option>
           <option value="live_slot">Khung giờ Trực tiếp (Live Slot)</option>
+          <option value="relay">Tiếp sóng (HLS .m3u8 / RTSP / RTMP)</option>
           <option value="graphic_cue">Lệnh bật/tắt Graphic (CG Cue)</option>
         </select>
+
+        <template x-if="form.item_type === 'relay'">
+          <div>
+            <label class="block text-slate-600 font-medium mb-1">Chọn kênh tiếp sóng</label>
+            <select x-model.number="form.relay_source_id" class="field">
+              <option value="">-- Chọn nguồn Relay --</option>
+              <template x-for="rs in relays" :key="rs.id">
+                <option :value="rs.id" x-text="rs.name + ' (' + rs.protocol.toUpperCase() + ')'"></option>
+              </template>
+            </select>
+          </div>
+        </template>
 
         <template x-if="form.item_type === 'media'">
           <div>
@@ -125,6 +138,7 @@
                       'bg-blue-100 text-blue-800': it.item_type === 'media',
                       'bg-amber-100 text-amber-800': it.item_type === 'ad_block',
                       'bg-emerald-100 text-emerald-800': it.item_type === 'live_slot',
+                      'bg-indigo-100 text-indigo-800': it.item_type === 'relay',
                       'bg-purple-100 text-purple-800': it.item_type === 'graphic_cue'
                     }"
                     x-text="it.item_type"></span>
@@ -182,8 +196,8 @@
 <script>
 function rundownApp() {
   return {
-    items: [], assets: [], adBlocks: [], slots: [], cgs: [], asRun: [],
-    form: { item_type: 'media', asset_id: '', ad_block_id: '', live_slot_id: '', cg_template_id: '', start_mode: 'sequential', scheduled_at: '', title: '' },
+    items: [], assets: [], adBlocks: [], slots: [], relays: [], cgs: [], asRun: [],
+    form: { item_type: 'media', asset_id: '', ad_block_id: '', live_slot_id: '', relay_source_id: '', cg_template_id: '', start_mode: 'sequential', scheduled_at: '', title: '' },
     adForm: { name: '', target_sec: 120, scte35_splice_id: 1 },
     async init() {
       await Promise.all([this.loadAll(), this.loadAsRun()]);
@@ -199,10 +213,10 @@ function rundownApp() {
       });
     },
     async loadAll() {
-      const [rd, mam, ads, sl, cg] = await Promise.all([
-        api('/api/rundown'), api('/api/mam/assets'), api('/api/ad-blocks'), api('/api/live/slots'), api('/api/cg/templates')
+      const [rd, mam, ads, sl, rl, cg] = await Promise.all([
+        api('/api/rundown'), api('/api/mam/assets'), api('/api/ad-blocks'), api('/api/live/slots'), api('/api/relay/sources'), api('/api/cg/templates')
       ]);
-      this.items = rd.items; this.assets = mam.assets; this.adBlocks = ads; this.slots = sl; this.cgs = cg.templates;
+      this.items = rd.items; this.assets = mam.assets; this.adBlocks = ads; this.slots = sl; this.relays = rl; this.cgs = cg.templates;
     },
     async loadAsRun() { this.asRun = await api('/api/as-run?limit=30'); },
     async addItem() {
@@ -210,6 +224,7 @@ function rundownApp() {
       if (!body.asset_id) body.asset_id = null;
       if (!body.ad_block_id) body.ad_block_id = null;
       if (!body.live_slot_id) body.live_slot_id = null;
+      if (!body.relay_source_id) body.relay_source_id = null;
       if (!body.cg_template_id) body.cg_template_id = null;
       if (!body.scheduled_at) body.scheduled_at = null;
       else body.scheduled_at = new Date(body.scheduled_at).toISOString();

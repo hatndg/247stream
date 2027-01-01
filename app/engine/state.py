@@ -13,6 +13,7 @@ class OnAirState(str, Enum):
     PLAYLIST = "PLAYLIST"
     AD_BREAK = "AD_BREAK"
     LIVE_OVERRIDE = "LIVE_OVERRIDE"
+    RELAY = "RELAY"
 
 
 @dataclass
@@ -22,6 +23,8 @@ class EngineSnapshot:
     current_source: str = ""
     current_rundown_id: int | None = None
     current_live_slot_id: int | None = None
+    current_relay_id: int | None = None
+    relay_use_live_logo: bool = False
     current_ad_block_id: int | None = None
     current_scte35_id: int | None = None
     started_at_ts: float = field(default_factory=time.time)
@@ -55,6 +58,7 @@ class BroadcastStateHub:
         self.manual_return_event = threading.Event()
         self.skip_current_event = threading.Event()
         self.live_cut_request: dict[str, Any] | None = None
+        self.relay_cut_request: dict[str, Any] | None = None
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -105,6 +109,7 @@ class BroadcastStateHub:
     def request_live_cut(self, slot_id: int, reason: str = "manual") -> None:
         with self._lock:
             self.live_cut_request = {"slot_id": slot_id, "reason": reason, "ts": time.time()}
+            self.relay_cut_request = None
             self.skip_current_event.set()
             self.manual_return_event.clear()
 
@@ -112,6 +117,19 @@ class BroadcastStateHub:
         with self._lock:
             req = self.live_cut_request
             self.live_cut_request = None
+            return req
+
+    def request_relay_cut(self, relay_id: int, reason: str = "manual") -> None:
+        with self._lock:
+            self.relay_cut_request = {"relay_id": relay_id, "reason": reason, "ts": time.time()}
+            self.live_cut_request = None
+            self.skip_current_event.set()
+            self.manual_return_event.clear()
+
+    def pop_relay_cut(self) -> dict[str, Any] | None:
+        with self._lock:
+            req = self.relay_cut_request
+            self.relay_cut_request = None
             return req
 
     def request_return_to_auto(self) -> None:

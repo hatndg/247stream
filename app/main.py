@@ -30,6 +30,7 @@ from app.engine.state import state_hub
 from app.engine.watchdog import watchdog
 from app.live.routes import router as live_router
 from app.mam.routes import router as mam_router
+from app.relay.routes import router as relay_router
 from app.scheduler.engine import scheduler
 from app.scheduler.routes import router as sched_router
 from app.ui.routes import router as ui_router
@@ -90,6 +91,7 @@ app.include_router(mam_router)
 app.include_router(cg_router)
 app.include_router(sched_router)
 app.include_router(live_router)
+app.include_router(relay_router)
 app.include_router(dest_router)
 app.include_router(mtx_router)
 app.include_router(ui_router)

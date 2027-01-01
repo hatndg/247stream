@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+{% block title %}Tiếp sóng (Relay) — 247stream{% endblock %}
+{% block content %}
+<div x-data="relayApp()" x-init="load()" class="space-y-4">
+  <div class="panel p-4 flex items-center justify-between flex-wrap gap-2">
+    <div>
+      <h2 class="text-sm font-semibold text-slate-900">Tiếp sóng nguồn ngoài (HLS .m3u8 / RTSP / RTMP / SRT)</h2>
+      <p class="text-xs text-slate-600">
+        Mọi luồng tiếp sóng đều đi qua <strong>Master Compositor</strong> → tự động <strong>đè đầy đủ Logo kênh (hoặc Logo LIVE), đồng hồ, ticker, lower-third</strong> và đẩy đồng thời ra tất cả đích phát!
+      </p>
+    </div>
+    <button @click="stopRelay()" class="btn btn-danger text-xs">⏹ Dừng tiếp sóng / Về tự động</button>
+  </div>
+
+  <!-- Add Relay Form -->
+  <form @submit.prevent="createSource" class="panel p-4 space-y-3 text-xs">
+    <h3 class="text-sm font-semibold text-slate-900">+ Thêm kênh tiếp sóng mới</h3>
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+      <div>
+        <label class="text-slate-600 font-medium">Tên kênh / nguồn</label>
+        <input x-model="form.name" required placeholder="VD: VTV1 HD / Cam Sân khấu" class="field" />
+      </div>
+      <div class="md:col-span-2">
+        <label class="text-slate-600 font-medium">URL luồng nguồn (.m3u8 HLS, rtsp://, rtmp://, rtmps://, srt://)</label>
+        <input x-model="form.source_url" required placeholder="https://.../index.m3u8 hoặc rtsp://... hoặc rtmp://..." class="field font-mono" />
+      </div>
+    </div>
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+      <div>
+        <label class="text-slate-600 font-medium">User-Agent (tùy chọn cho HLS/HTTP có bảo vệ)</label>
+        <input x-model="form.user_agent" placeholder="VD: Mozilla/5.0 ..." class="field font-mono text-[11px]" />
+      </div>
+      <div>
+        <label class="text-slate-600 font-medium">Referer Header (tùy chọn cho HLS .m3u8)</label>
+        <input x-model="form.referer" placeholder="VD: https://example.com/" class="field font-mono text-[11px]" />
+      </div>
+    </div>
+    <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+      <div class="flex flex-wrap gap-5 text-slate-700">
+        <label class="flex items-center gap-2">
+          <input type="checkbox" x-model="form.use_live_logo" /> Dùng <strong>Logo kênh (LIVE)</strong> khi tiếp sóng
+        </label>
+        <label class="flex items-center gap-2">
+          <input type="checkbox" x-model="form.auto_reconnect" /> Tự kết nối lại nếu đứt tín hiệu
+        </label>
+      </div>
+      <button type="submit" class="btn btn-primary">+ Thêm nguồn tiếp sóng</button>
+    </div>
+  </form>
+
+  <!-- Relay Sources Grid -->
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <template x-if="sources.length === 0">
+      <p class="panel p-6 text-center text-xs text-slate-500 col-span-full">
+        Chưa có nguồn tiếp sóng nào. Hãy dán link <code>.m3u8</code>, <code>rtsp://</code>, <code>rtmp://</code> hoặc <code>srt://</code> ở form phía trên.
+      </p>
+    </template>
+    <template x-for="s in sources" :key="s.id">
+      <div class="panel p-4 space-y-3 text-xs" :class="s.is_on_air ? 'ring-2 ring-indigo-500' : ''">
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="text-sm font-semibold text-slate-900 truncate" x-text="s.name"></span>
+              <span class="px-1.5 py-0.5 rounded uppercase text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200" x-text="s.protocol"></span>
+              <template x-if="s.is_on_air">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-600 text-white animate-pulse">● ĐANG TIẾP SÓNG</span>
+              </template>
+            </div>
+            <div class="text-[11px] font-mono text-slate-500 truncate mt-1" x-text="s.source_url"></div>
+            <div class="text-[11px] text-slate-600 mt-1">
+              Logo: <strong x-text="s.use_live_logo ? 'Logo LIVE' : 'Logo Thường'"></strong> •
+              Auto-reconnect: <strong x-text="s.auto_reconnect ? 'ON' : 'OFF'"></strong>
+            </div>
+            <template x-if="probeMap[s.id]">
+              <div class="text-[11px] text-emerald-700 font-mono mt-1" x-text="probeMap[s.id]"></div>
+            </template>
+            <template x-if="s.last_error">
+              <div class="text-[11px] text-red-600 mt-1 truncate" x-text="'Lỗi: ' + s.last_error"></div>
+            </template>
+          </div>
+          <div class="flex flex-col gap-1.5 shrink-0">
+            <button @click="goOnAir(s.id)" class="btn btn-primary text-xs py-1.5 px-3"
+                    x-text="s.is_on_air ? '↻ Kết nối lại' : '📡 TIẾP SÓNG'"></button>
+            <button @click="probe(s.id)" class="btn btn-ghost text-[11px] py-1 px-2">🔍 Kiểm tra</button>
+            <button @click="del(s.id)" class="text-red-600 hover:underline text-[11px] text-center pt-0.5">Xóa</button>
+          </div>
+        </div>
+      </div>
+    </template>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function relayApp() {
+  return {
+    sources: [], probeMap: {},
+    form: { name: '', source_url: '', user_agent: '', referer: '', use_live_logo: true, auto_reconnect: true },
+    async load() { this.sources = await api('/api/relay/sources'); },
+    async createSource() {
+      await api('/api/relay/sources', { method: 'POST', body: JSON.stringify(this.form) });
+      this.form.name = ''; this.form.source_url = ''; this.form.user_agent = ''; this.form.referer = '';
+      toast('Đã thêm nguồn tiếp sóng!', 'ok');
+      await this.load();
+    },
+    async probe(id) {
+      this.probeMap[id] = 'Đang kiểm tra luồng...';
+      try {
+        const r = await api(`/api/relay/sources/${id}/probe`, { method: 'POST' });
+        this.probeMap[id] = `OK • ${r.width}x${r.height}@${r.fps}fps (${r.codec_v}/${r.codec_a || 'no-audio'})`;
+        toast('Nguồn tín hiệu hoạt động tốt!', 'ok');
+      } catch (e) {
+        this.probeMap[id] = '';
+        toast(e.message, 'err');
+      }
+      await this.load();
+    },
+    async goOnAir(id) {
+      await api(`/api/relay/sources/${id}/air`, { method: 'POST' });
+      toast('Đã chuyển sang TIẾP SÓNG (giữ nguyên branding)!', 'ok');
+      setTimeout(() => this.load(), 800);
+    },
+    async stopRelay() {
+      await api('/api/relay/stop', { method: 'POST' });
+      toast('Đã dừng tiếp sóng, quay lại lịch/Testcard', 'info');
+      setTimeout(() => this.load(), 800);
+    },
+    async del(id) {
+      if (!confirm('Xóa nguồn tiếp sóng này?')) return;
+      await api(`/api/relay/sources/${id}`, { method: 'DELETE' });
+      await this.load();
+    },
+  };
+}
+</script>
+{% endblock %}

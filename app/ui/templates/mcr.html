@@ -23,6 +23,7 @@
                 :class="{
                   'bg-red-600 text-white tally-on': state.on_air_state === 'PLAYLIST',
                   'bg-emerald-600 text-white tally-live': state.on_air_state === 'LIVE_OVERRIDE',
+                  'bg-indigo-600 text-white tally-live': state.on_air_state === 'RELAY',
                   'bg-amber-600 text-white tally-ad': state.on_air_state === 'AD_BREAK',
                   'bg-slate-700 text-white': state.on_air_state === 'SLATE_FILLER'
                 }"
@@ -114,6 +115,26 @@
         </template>
       </div>
 
+      <!-- Quick Relay -->
+      <div class="panel p-4 space-y-2.5">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-slate-900">Tiếp sóng nhanh (Relay)</h3>
+          <a href="/relay" class="text-xs text-blue-600 font-medium hover:underline">Quản lý →</a>
+        </div>
+        <template x-if="relays.length === 0">
+          <p class="text-xs text-slate-500">Chưa có nguồn m3u8/RTSP/RTMP. Thêm trong Tiếp sóng.</p>
+        </template>
+        <template x-for="r in relays" :key="r.id">
+          <div class="flex items-center justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+            <div class="min-w-0 pr-2">
+              <div class="text-xs font-semibold text-slate-900 truncate" x-text="r.name"></div>
+              <div class="text-[10px] text-slate-500 uppercase font-mono" x-text="r.protocol + (r.use_live_logo ? ' • LOGO LIVE' : ' • LOGO THƯỜNG')"></div>
+            </div>
+            <button @click="airRelay(r.id)" class="btn btn-primary text-xs py-1 px-2.5 shrink-0">AIR</button>
+          </div>
+        </template>
+      </div>
+
       <!-- CG Quick Fire -->
       <div class="panel p-4 space-y-2.5">
         <div class="flex items-center justify-between">
@@ -183,9 +204,9 @@ function mcrApp() {
       disk_used_gb: 0, disk_quota_gb: 32, cpu_alert: 'ok', mediamtx_running: false,
       destinations: [], warnings: []
     },
-    slots: [], cgs: [], hls: null,
+    slots: [], relays: [], cgs: [], hls: null,
     async init() {
-      await Promise.all([this.loadSlots(), this.loadCgs()]);
+      await Promise.all([this.loadSlots(), this.loadRelays(), this.loadCgs()]);
       this.connectWs();
       this.reloadHls();
     },
@@ -239,6 +260,8 @@ function mcrApp() {
       }
     },
     async loadSlots() { this.slots = await api('/api/live/slots'); },
+    async loadRelays() { this.relays = await api('/api/relay/sources'); },
+    async airRelay(id) { await api(`/api/relay/sources/${id}/air`, { method: 'POST' }); toast('Đã chuyển sang TIẾP SÓNG', 'ok'); },
     async loadCgs() { this.cgs = (await api('/api/cg/templates')).templates; },
     async cutLive(id) { await api(`/api/live/slots/${id}/cut`, { method: 'POST' }); toast('Đã gửi lệnh CUT TO LIVE', 'ok'); },
     async returnAuto() { await api('/api/live/return', { method: 'POST' }); toast('Đã quay lại lịch tự động', 'ok'); },

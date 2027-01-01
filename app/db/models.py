@@ -158,6 +158,23 @@ class CgEvent(Base):
     template: Mapped[CgTemplate] = relationship("CgTemplate")
 
 
+class RelaySource(Base):
+    __tablename__ = "relay_sources"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    source_url: Mapped[str] = mapped_column(Text, nullable=False)
+    protocol: Mapped[str] = mapped_column(String(16), default="hls")
+    # hls | rtsp | rtmp | rtmps | srt | http
+    user_agent: Mapped[str] = mapped_column(Text, default="")
+    referer: Mapped[str] = mapped_column(Text, default="")
+    use_live_logo: Mapped[bool] = mapped_column(Boolean, default=True)
+    auto_reconnect: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class RundownItem(Base):
     __tablename__ = "rundown_items"
 
@@ -165,11 +182,12 @@ class RundownItem(Base):
     position: Mapped[int] = mapped_column(Integer, default=0, index=True)
     title: Mapped[str] = mapped_column(String(255), default="")
     item_type: Mapped[str] = mapped_column(String(20), nullable=False, default="media")
-    # media | ad_block | live_slot | graphic_cue
+    # media | ad_block | live_slot | graphic_cue | relay
     asset_id: Mapped[Optional[int]] = mapped_column(ForeignKey("media_assets.id", ondelete="SET NULL"), nullable=True)
     ad_block_id: Mapped[Optional[int]] = mapped_column(ForeignKey("ad_blocks.id", ondelete="SET NULL"), nullable=True)
     live_slot_id: Mapped[Optional[int]] = mapped_column(ForeignKey("live_slots.id", ondelete="SET NULL"), nullable=True)
     cg_template_id: Mapped[Optional[int]] = mapped_column(ForeignKey("cg_templates.id", ondelete="SET NULL"), nullable=True)
+    relay_source_id: Mapped[Optional[int]] = mapped_column(ForeignKey("relay_sources.id", ondelete="SET NULL"), nullable=True)
     start_mode: Mapped[str] = mapped_column(String(20), default="sequential")
     # sequential | hard | soft
     scheduled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -185,6 +203,7 @@ class RundownItem(Base):
     ad_block: Mapped[Optional[AdBlock]] = relationship("AdBlock")
     live_slot: Mapped[Optional[LiveSlot]] = relationship("LiveSlot")
     cg_template: Mapped[Optional[CgTemplate]] = relationship("CgTemplate")
+    relay_source: Mapped[Optional[RelaySource]] = relationship("RelaySource")
 
 
 class Destination(Base):

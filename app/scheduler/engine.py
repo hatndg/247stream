@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.cg.native import native_cg_manager
 from app.config import get_settings
 from app.db.database import db_session, get_setting
-from app.db.models import AdBlock, AsRunLog, CgTemplate, LiveSlot, MediaAsset, RundownItem
+from app.db.models import AdBlock, AsRunLog, CgTemplate, LiveSlot, MediaAsset, RelaySource, RundownItem
 from app.engine.scte35 import Scte35Cue, apply_cue_to_hls_file
 from app.engine.state import OnAirState, state_hub
 from app.engine.switcher import SourceSpec, switcher
@@ -252,6 +252,93 @@ class PlayoutScheduler:
         self._log_as_run("ad_break", block_name, f"ad_block:{ad_block_id}", started, item_id, scte35_id=splice_id)
         state_hub.update(current_ad_block_id=None, current_scte35_id=None)
 
+    def _play_relay(self, relay_id: int, reason: str = "manual", max_duration_sec: float | None = None) -> None:
+        from app.mam.scanner import probe_media
+
+        with db_session() as db:
+            rs = db.get(RelaySource, relay_id)
+            if not rs or not rs.is_enabled:
+                return
+            name = rs.name
+            source_url = rs.source_url
+            protocol = rs.protocol
+            user_agent = rs.user_agent
+            referer = rs.referer
+            use_live_logo = bool(rs.use_live_logo)
+            auto_reconnect = bool(rs.auto_reconnect)
+
+        # Quick non-blocking audio detection so video-only RTSP streams get silent audio safely
+        has_audio = True
+        try:
+            info = probe_media(source_url, timeout=6)
+            if info.codec_v and not info.codec_a:
+                has_audio = False
+        except Exception:
+            pass
+
+        started = _utc_now()
+        state_hub.manual_return_event.clear()
+        state_hub.update(
+            on_air_state=OnAirState.RELAY.value,
+            current_title=f"TIẾP SÓNG ({protocol.upper()}): {name}",
+            current_source=source_url,
+            current_relay_id=relay_id,
+            relay_use_live_logo=use_live_logo,
+            current_live_slot_id=None,
+            current_rundown_id=None,
+            current_ad_block_id=None,
+            started_at_ts=time.time(),
+            expected_duration_ms=int(max_duration_sec * 1000) if max_duration_sec else 0,
+        )
+        try:
+            from app.engine.compositor import compositor
+            compositor.restart()
+        except Exception:
+            pass
+
+        start_ts = time.time()
+        while not self._stop_event.is_set() and not state_hub.manual_return_event.is_set() and not state_hub.skip_current_event.is_set():
+            if state_hub.live_cut_request or state_hub.relay_cut_request:
+                break
+            remaining = None
+            if max_duration_sec:
+                remaining = max_duration_sec - (time.time() - start_ts)
+                if remaining <= 0.5:
+                    break
+
+            switcher.play_source(
+                SourceSpec(
+                    kind="relay",
+                    path=source_url,
+                    title=name,
+                    max_duration_sec=remaining,
+                    user_agent=user_agent,
+                    referer=referer,
+                    has_audio=has_audio,
+                ),
+                stop_flag=self._stop_event,
+            )
+            if (
+                not auto_reconnect
+                or self._stop_event.is_set()
+                or state_hub.manual_return_event.is_set()
+                or state_hub.skip_current_event.is_set()
+                or state_hub.live_cut_request
+                or state_hub.relay_cut_request
+            ):
+                break
+            if max_duration_sec and (time.time() - start_ts) >= max_duration_sec:
+                break
+            time.sleep(2.0)
+
+        self._log_as_run("relay", f"TIẾP SÓNG: {name}", source_url, started, reason=reason)
+        state_hub.update(current_relay_id=None, relay_use_live_logo=False, on_air_state=OnAirState.PLAYLIST.value)
+        try:
+            from app.engine.compositor import compositor
+            compositor.restart()
+        except Exception:
+            pass
+
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             # Highest priority: Live Override
@@ -259,6 +346,13 @@ class PlayoutScheduler:
             if cut_req:
                 state_hub.skip_current_event.clear()
                 self._play_live_override(cut_req["slot_id"], reason=cut_req.get("reason", "manual"))
+                continue
+
+            # Next priority: Relay (HLS/RTSP/RTMP/SRT re-broadcast with branding)
+            relay_req = state_hub.pop_relay_cut()
+            if relay_req:
+                state_hub.skip_current_event.clear()
+                self._play_relay(relay_req["relay_id"], reason=relay_req.get("reason", "manual"))
                 continue
 
             state_hub.skip_current_event.clear()
@@ -293,6 +387,7 @@ class PlayoutScheduler:
                         "ad_block_id": item.ad_block_id,
                         "live_slot_id": item.live_slot_id,
                         "cg_template_id": item.cg_template_id,
+                        "relay_source_id": item.relay_source_id,
                         "payload": item.payload_json,
                         "planned_duration_ms": item.planned_duration_ms,
                     }
@@ -338,6 +433,12 @@ class PlayoutScheduler:
 
             if itype == "live_slot" and item_info["live_slot_id"]:
                 self._play_live_override(item_info["live_slot_id"], reason="scheduled")
+                self._mark_item(iid, "played")
+                continue
+
+            if itype == "relay" and item_info["relay_source_id"]:
+                max_sec = (item_info["planned_duration_ms"] / 1000.0) if item_info["planned_duration_ms"] else None
+                self._play_relay(item_info["relay_source_id"], reason="scheduled", max_duration_sec=max_sec)
                 self._mark_item(iid, "played")
                 continue
 

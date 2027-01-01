@@ -22,12 +22,13 @@ def _serialize_item(r: RundownItem) -> dict:
     return {
         "id": r.id,
         "position": r.position,
-        "title": r.title or (r.asset.title if r.asset else (r.ad_block.name if r.ad_block else (r.live_slot.name if r.live_slot else ""))),
+        "title": r.title or (r.asset.title if r.asset else (r.ad_block.name if r.ad_block else (r.live_slot.name if r.live_slot else (r.relay_source.name if r.relay_source else "")))),
         "item_type": r.item_type,
         "asset_id": r.asset_id,
         "ad_block_id": r.ad_block_id,
         "live_slot_id": r.live_slot_id,
         "cg_template_id": r.cg_template_id,
+        "relay_source_id": r.relay_source_id,
         "start_mode": r.start_mode,
         "scheduled_at": r.scheduled_at.isoformat() if r.scheduled_at else None,
         "planned_duration_ms": r.planned_duration_ms or (r.asset.effective_duration_ms if r.asset else (r.ad_block.target_duration_ms if r.ad_block else 0)),
@@ -43,6 +44,7 @@ class RundownCreateRequest(BaseModel):
     ad_block_id: int | None = None
     live_slot_id: int | None = None
     cg_template_id: int | None = None
+    relay_source_id: int | None = None
     start_mode: str = "sequential"
     scheduled_at: str | None = None
     planned_duration_ms: int = 0
@@ -90,6 +92,7 @@ def add_rundown_item(
         ad_block_id=payload.ad_block_id,
         live_slot_id=payload.live_slot_id,
         cg_template_id=payload.cg_template_id,
+        relay_source_id=payload.relay_source_id,
         start_mode=payload.start_mode,
         scheduled_at=sched_dt,
         planned_duration_ms=payload.planned_duration_ms,
