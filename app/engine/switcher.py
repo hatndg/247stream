@@ -54,13 +54,25 @@ class GaplessSwitcher:
             slate_sub = str(get_setting(db, "slate_subtitle", "Automated Playout 24/7"))
             fallback_mode = str(get_setting(db, "fallback_mode", "testcard"))
             testcard_tone = bool(get_setting(db, "testcard_tone", False))
+            testcard_title = str(get_setting(db, "testcard_title", "") or "").strip() or channel_name
+            testcard_subtitle = str(get_setting(db, "testcard_subtitle", "") or "").strip() or slate_title
+            testcard_badge_raw = str(
+                get_setting(db, "testcard_badge", "TEST CARD  •  {w}x{h}p{fps}  •  NO PROGRAM") or ""
+            ).strip()
+
+        def _esc_dt(val: str) -> str:
+            return (
+                val.replace("\\", "\\\\")
+                .replace(":", "\\:")
+                .replace("'", "")
+                .replace("%", "\\%")
+            )
 
         cmd = [settings.ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-re"]
 
         if spec.kind == "slate" or not spec.path:
-            safe_ch = channel_name.replace(":", "\\:").replace("'", "")
-            safe_t = slate_title.replace(":", "\\:").replace("'", "")
-            safe_s = slate_sub.replace(":", "\\:").replace("'", "")
+            safe_t = _esc_dt(slate_title)
+            safe_s = _esc_dt(slate_sub)
 
             if fallback_mode == "slate":
                 cmd += [
@@ -89,14 +101,29 @@ class GaplessSwitcher:
                 f_lg = max(32, int(h * 0.052))
                 f_md = max(20, int(h * 0.028))
                 f_sm = max(16, int(h * 0.022))
-                spec_lbl = f"TEST CARD  •  {w}x{h}p{fps}  •  NO PROGRAM"
-                vf = (
-                    f"drawbox=x={box_x}:y={box_y}:w={box_w}:h={box_h}:color=0x0f172a@0.86:t=fill,"
-                    f"drawbox=x={box_x}:y={box_y}:w={box_w}:h=6:color=0xdc2626@1.0:t=fill,"
-                    f"drawtext=text='{safe_ch}':fontcolor=white:fontsize={f_lg}:x=(w-text_w)/2:y={box_y + int(box_h * 0.22)},"
-                    f"drawtext=text='{safe_t}':fontcolor=0xe2e8f0:fontsize={f_md}:x=(w-text_w)/2:y={box_y + int(box_h * 0.52)},"
-                    f"drawtext=text='{spec_lbl}':fontcolor=0xfbbf24:fontsize={f_sm}:x=(w-text_w)/2:y={box_y + int(box_h * 0.76)}"
+
+                rendered_badge = (
+                    testcard_badge_raw
+                    .replace("{w}", str(w))
+                    .replace("{h}", str(h))
+                    .replace("{fps}", str(fps))
+                    .replace("{channel}", channel_name)
                 )
+                safe_tc_title = _esc_dt(testcard_title)
+                safe_tc_sub = _esc_dt(testcard_subtitle)
+                safe_tc_badge = _esc_dt(rendered_badge)
+
+                vf_parts = [
+                    f"drawbox=x={box_x}:y={box_y}:w={box_w}:h={box_h}:color=0x0f172a@0.86:t=fill",
+                    f"drawbox=x={box_x}:y={box_y}:w={box_w}:h=6:color=0xdc2626@1.0:t=fill",
+                    f"drawtext=text='{safe_tc_title}':fontcolor=white:fontsize={f_lg}:x=(w-text_w)/2:y={box_y + int(box_h * 0.22)}",
+                    f"drawtext=text='{safe_tc_sub}':fontcolor=0xe2e8f0:fontsize={f_md}:x=(w-text_w)/2:y={box_y + int(box_h * 0.52)}",
+                ]
+                if safe_tc_badge:
+                    vf_parts.append(
+                        f"drawtext=text='{safe_tc_badge}':fontcolor=0xfbbf24:fontsize={f_sm}:x=(w-text_w)/2:y={box_y + int(box_h * 0.76)}"
+                    )
+                vf = ",".join(vf_parts)
 
             cmd += ["-vf", vf]
             if testcard_tone and fallback_mode != "slate":

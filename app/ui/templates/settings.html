@@ -38,8 +38,25 @@
         <input type="checkbox" x-model="cfg.testcard_tone" /> Phát âm chuẩn 1 kHz trên Testcard
       </label>
     </div>
-    <input x-model="cfg.slate_title" placeholder="Tiêu đề màn hình Testcard / Slate" class="field" />
-    <input x-model="cfg.slate_subtitle" placeholder="Phụ đề màn hình Slate" class="field" />
+    <div class="subpanel p-3 space-y-2">
+      <div class="text-[11px] font-semibold text-slate-700">Tùy chỉnh chữ trên Testcard</div>
+      <div>
+        <label class="text-slate-500">Dòng 1 (chữ lớn — để trống sẽ lấy Tên kênh)</label>
+        <input x-model="cfg.testcard_title" placeholder="VD: DPLAY+1 HD" class="field" />
+      </div>
+      <div>
+        <label class="text-slate-500">Dòng 2 (chữ vừa — để trống sẽ lấy Tiêu đề Slate)</label>
+        <input x-model="cfg.testcard_subtitle" placeholder="VD: Chương trình sẽ tiếp tục trong giây lát" class="field" />
+      </div>
+      <div>
+        <label class="text-slate-500">Dòng 3 (badge vàng — hỗ trợ {w}, {h}, {fps}, {channel})</label>
+        <input x-model="cfg.testcard_badge" placeholder="TEST CARD  •  {w}x{h}p{fps}  •  NO PROGRAM" class="field font-mono text-[11px]" />
+      </div>
+    </div>
+    <div class="grid grid-cols-1 gap-2">
+      <input x-model="cfg.slate_title" placeholder="Tiêu đề màn hình Slate" class="field" />
+      <input x-model="cfg.slate_subtitle" placeholder="Phụ đề màn hình Slate" class="field" />
+    </div>
     <div class="flex gap-2">
       <button @click="saveSettings(true)" class="btn btn-primary">💾 Lưu & Restart Master</button>
       <button @click="saveSettings(false)" class="btn btn-ghost">Lưu không restart</button>

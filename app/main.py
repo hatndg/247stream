@@ -124,6 +124,7 @@ def read_settings(_: User = Depends(require_role("viewer")), db: Session = Depen
         "master_video_bitrate", "master_audio_bitrate", "x264_preset", "x264_threads",
         "master_mode", "cg_backend", "disk_quota_gb", "loop_rundown",
         "fallback_asset_id", "fallback_mode", "testcard_tone",
+        "testcard_title", "testcard_subtitle", "testcard_badge",
         "slate_title", "slate_subtitle",
     ]
     return {k: get_setting(db, k) for k in keys}
@@ -145,6 +146,7 @@ def update_settings(
         "master_video_bitrate", "master_audio_bitrate", "x264_preset", "x264_threads",
         "master_mode", "cg_backend", "disk_quota_gb", "loop_rundown",
         "fallback_asset_id", "fallback_mode", "testcard_tone",
+        "testcard_title", "testcard_subtitle", "testcard_badge",
         "slate_title", "slate_subtitle",
     }
     for k, v in payload.settings.items():
@@ -155,6 +157,9 @@ def update_settings(
     native_cg_manager.sync_from_db()
     if payload.restart_compositor:
         compositor.restart()
+        if state_hub.snapshot.on_air_state == "SLATE_FILLER":
+            from app.engine.switcher import switcher
+            switcher.abort_current()
     return {"ok": True}
 
 

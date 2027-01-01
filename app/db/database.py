@@ -129,6 +129,9 @@ def seed_defaults(session: Session) -> None:
         "fallback_asset_id": None,
         "fallback_mode": "testcard",  # testcard | slate
         "testcard_tone": False,
+        "testcard_title": "",
+        "testcard_subtitle": "",
+        "testcard_badge": "TEST CARD  •  {w}x{h}p{fps}  •  NO PROGRAM",
         "slate_title": "247TV — SẼ PHÁT SÓNG TRONG GIÂY LÁT",
         "slate_subtitle": "Hệ thống phát sóng tự động 24/7",
     }
