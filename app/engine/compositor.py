@@ -151,14 +151,14 @@ class MasterCompositor:
                 "-ac", "2",
             ]
 
-        # Output tee: local HLS preview (+ optional MediaMTX internal/master bus)
+        # Output tee: local HLS preview (+ optional MediaMTX internal/master bus with onfail=ignore)
         hls_opts = (
             f"[f=hls:hls_time=2:hls_list_size=6:hls_flags=delete_segments+append_list+omit_endlist:"
             f"hls_segment_filename={seg_pattern}]{hls_path}"
         )
         tee_targets = [hls_opts]
         if state_hub.snapshot.mediamtx_running:
-            rtmp_target = f"[f=flv:flvflags=no_duration_filesize]{settings.master_rtmp_url}"
+            rtmp_target = f"[f=flv:flvflags=no_duration_filesize:onfail=ignore]{settings.master_rtmp_url}"
             tee_targets.append(rtmp_target)
 
         cmd += ["-f", "tee", "|".join(tee_targets)]
@@ -172,10 +172,20 @@ class MasterCompositor:
                 self._proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
                     text=True,
                     bufsize=1,
                 )
+                def _drain_stderr(pipe):
+                    try:
+                        for err_line in pipe:
+                            txt = err_line.strip()
+                            if txt:
+                                print(f"[Compositor] {txt}")
+                    except Exception:
+                        pass
+                if self._proc.stderr is not None:
+                    threading.Thread(target=_drain_stderr, args=(self._proc.stderr,), daemon=True).start()
                 state_hub.update(compositor_running=True)
                 fps = 0.0
                 speed = 0.0

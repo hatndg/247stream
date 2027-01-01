@@ -56,7 +56,14 @@
     </div>
 
     <div class="panel p-4 space-y-3">
-      <h3 class="text-sm font-semibold text-slate-900">Sao lưu & Khôi phục mã hóa (Fernet PBKDF2)</h3>
+      <div class="flex items-center justify-between gap-2">
+        <h3 class="text-sm font-semibold text-slate-900">Sao lưu & Khôi phục mã hóa (Fernet PBKDF2)</h3>
+        <button @click="saveAutoBackup()" class="btn btn-ghost text-[11px] py-1 px-2">💾 Lưu Snapshot ngay</button>
+      </div>
+      <div class="text-[11px] text-slate-600 bg-emerald-50 border border-emerald-200 rounded-lg p-2">
+        Auto-Backup chống sập đang bật (30s/lần, tự khôi phục & tự phát lại khi khởi động):
+        <strong class="text-emerald-800" x-text="autoBak.exists ? ('Đã lưu • ' + (autoBak.last_saved_at || 'OK')) : 'Đang chờ lần lưu đầu'"></strong>
+      </div>
       <form method="post" action="/api/backup/export" class="flex gap-2">
         <input name="password" type="password" required minlength="4" placeholder="Mật khẩu mã hóa backup" class="field" />
         <button type="submit" class="btn btn-primary whitespace-nowrap">⬇ Xuất Backup</button>
@@ -110,12 +117,18 @@
 <script>
 function settingsApp() {
   return {
-    cfg: {}, users: [],
+    cfg: {}, users: [], autoBak: { exists: false, last_saved_at: null },
     pw: { current_password: '', new_password: '' },
     nu: { username: '', password: '', role: 'operator' },
     async load() {
       this.cfg = await api('/api/system/settings');
+      try { this.autoBak = await api('/api/backup/auto-status'); } catch (_) {}
       try { this.users = await api('/api/users'); } catch (_) {}
+    },
+    async saveAutoBackup() {
+      const r = await api('/api/backup/auto-save', { method: 'POST' });
+      this.autoBak = { exists: true, last_saved_at: r.last_saved_at };
+      toast('Đã lưu Auto-Backup snapshot an toàn!', 'ok');
     },
     async saveSettings(restart) {
       await api('/api/system/settings', { method: 'PATCH', body: JSON.stringify({ settings: this.cfg, restart_compositor: restart }) });

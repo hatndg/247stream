@@ -146,18 +146,34 @@ class FanoutManager:
                 d.status = "connecting" if reconnects == 0 else "reconnecting"
                 d.reconnect_count = reconnects
 
-            # Pull from MediaMTX Master Bus if live, otherwise fall back to local HLS playlist
-            if state_hub.snapshot.mediamtx_running:
+            # Pull from MediaMTX Master Bus ONLY when internal/master is actually published;
+            # otherwise seamlessly fall back to local HLS playlist (prevents RTMP I/O error).
+            from app.engine.mediamtx_client import is_master_published
+            hls_manifest = settings.hls_dir / "master.m3u8"
+            use_rtmp = is_master_published()
+            if use_rtmp:
                 input_url = settings.master_rtmp_url
+            elif hls_manifest.exists():
+                input_url = str(hls_manifest)
             else:
-                input_url = str(settings.hls_dir / "master.m3u8")
+                with db_session() as db:
+                    d = db.get(Destination, dest_id)
+                    if d:
+                        d.status = "connecting"
+                        d.last_error = "Đang chờ Master xuất hình..."
+                stop_ev.wait(1.5)
+                continue
 
             cmd = [
                 settings.ffmpeg_bin,
                 "-hide_banner",
                 "-loglevel", "error",
                 "-progress", "pipe:1",
-                "-re",
+                "-fflags", "+genpts+discardcorrupt",
+            ]
+            if not use_rtmp:
+                cmd += ["-re"]
+            cmd += [
                 "-i", input_url,
                 "-c", "copy",
             ]

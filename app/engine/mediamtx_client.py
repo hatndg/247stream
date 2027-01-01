@@ -53,9 +53,9 @@ authMethod: http
 authHTTPAddress: {webhook_base}/auth
 authHTTPExclude:
   - action: read
-    path: ~^internal/
+    path: ~^internal/.*$
   - action: publish
-    path: internal/master
+    path: ~^internal/.*$
   - action: api
 
 paths:
@@ -151,7 +151,21 @@ class MediaMTXSupervisor:
                 self._proc.kill()
         state_hub.update(mediamtx_running=False)
 
+    def _wait_rtmp_port(self, port: int, timeout_sec: float = 8.0) -> bool:
+        import socket
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline and not self._stop_event.is_set():
+            if self._proc and self._proc.poll() is not None:
+                return False
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    return True
+            except OSError:
+                time.sleep(0.25)
+        return False
+
     def _run_loop(self, auto_download: bool) -> None:
+        settings = get_settings()
         while not self._stop_event.is_set():
             binary = ensure_mediamtx_binary(auto_download=auto_download)
             if not binary:
@@ -166,7 +180,17 @@ class MediaMTXSupervisor:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.STDOUT,
                 )
-                state_hub.update(mediamtx_running=True)
+                ready = self._wait_rtmp_port(settings.rtmp_port)
+                if ready:
+                    state_hub.update(mediamtx_running=True)
+                    print(f"[MediaMTX] Listening on RTMP :{settings.rtmp_port}, SRT :{settings.srt_port} — restarting compositor to publish internal/master")
+                    try:
+                        from app.engine.compositor import compositor
+                        compositor.restart()
+                    except Exception:
+                        pass
+                else:
+                    print(f"[MediaMTX] Warning: RTMP port :{settings.rtmp_port} did not open in time.")
                 while not self._stop_event.is_set():
                     if self._proc.poll() is not None:
                         break
@@ -177,6 +201,21 @@ class MediaMTXSupervisor:
                 state_hub.update(mediamtx_running=False)
             if not self._stop_event.is_set():
                 time.sleep(3)
+
+
+def is_master_published() -> bool:
+    """Check via MediaMTX REST API whether internal/master currently has an active publisher."""
+    if not state_hub.snapshot.mediamtx_running:
+        return False
+    settings = get_settings()
+    try:
+        with httpx.Client(timeout=1.5) as client:
+            r = client.get(f"http://127.0.0.1:{settings.mediamtx_api_port}/v3/paths/get/internal/master")
+            if r.status_code == 200:
+                return bool(r.json().get("ready", False))
+    except Exception:
+        pass
+    return False
 
 
 mediamtx_supervisor = MediaMTXSupervisor()

@@ -15,6 +15,11 @@ from app.auth.security import record_audit, require_role
 from app.cg.native import native_cg_manager
 from app.cg.routes import router as cg_router
 from app.config import get_settings
+from app.db.auto_backup import (
+    auto_backup_manager,
+    check_db_integrity,
+    recover_stuck_playback_on_boot,
+)
 from app.db.database import db_session, get_db, get_setting, init_engine, seed_defaults, set_setting
 from app.db.models import User
 from app.destinations.routes import router as dest_router
@@ -35,12 +40,27 @@ async def lifespan(_app: FastAPI):
     settings = get_settings()
     settings.ensure_dirs()
     init_engine()
+
+    # Auto-heal corrupted SQLite DB from crash before seeding/starting playout
+    db_file = Path(settings.db_path)
+    if db_file.exists() and not check_db_integrity():
+        corrupt_copy = db_file.with_suffix(f".corrupt.{int(asyncio.get_event_loop().time())}")
+        db_file.rename(corrupt_copy)
+        print(f"[AutoRecovery] SQLite integrity failed; moved to {corrupt_copy.name} and rebuilding.")
+        init_engine()
+
     with db_session() as db:
         seed_defaults(db)
+
+    # Restore full state automatically if DB was wiped/rebuilt, then resume interrupted items
+    auto_backup_manager.try_restore_if_empty()
+    recover_stuck_playback_on_boot()
+
     state_hub.bind_loop(asyncio.get_running_loop())
     native_cg_manager.sync_from_db()
 
     if settings.auto_start_playout:
+        auto_backup_manager.start(interval_sec=30.0)
         mediamtx_supervisor.start(auto_download=True)
         native_cg_manager.start_clock_updater()
         compositor.start()
@@ -55,6 +75,7 @@ async def lifespan(_app: FastAPI):
     compositor.stop()
     native_cg_manager.stop_clock_updater()
     mediamtx_supervisor.stop()
+    auto_backup_manager.stop()
 
 
 app = FastAPI(title="247stream Broadcast Playout", version="2.0.0", lifespan=lifespan)
@@ -171,6 +192,23 @@ def restart_compositor(user: User = Depends(require_role("operator")), db: Sessi
     compositor.restart()
     record_audit(db, user, "compositor_restart")
     return {"ok": True}
+
+
+@app.get("/api/backup/auto-status")
+def auto_backup_status(_: User = Depends(require_role("viewer"))):
+    snap = get_settings().backups_dir / "auto_snapshot.json"
+    return {
+        "exists": snap.exists(),
+        "size_bytes": snap.stat().st_size if snap.exists() else 0,
+        "last_saved_at": auto_backup_manager.last_saved_at,
+    }
+
+
+@app.post("/api/backup/auto-save")
+def trigger_auto_backup(user: User = Depends(require_role("operator")), db: Session = Depends(get_db)):
+    auto_backup_manager.save_now(force=True)
+    record_audit(db, user, "auto_backup_save")
+    return {"ok": True, "last_saved_at": auto_backup_manager.last_saved_at}
 
 
 @app.get("/hls/{filename:path}")
