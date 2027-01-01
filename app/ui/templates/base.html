@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}247stream MCR{% endblock %}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.6/Sortable.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.8/dist/cdn.min.js"></script>
+  <link rel="stylesheet" href="/static/mcr.css" />
+</head>
+<body class="min-h-screen flex flex-col">
+  <header class="border-b border-slate-200 bg-white/95 backdrop-blur sticky top-0 z-40 shadow-sm">
+    <div class="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between gap-4">
+      <div class="flex items-center gap-6">
+        <a href="/" class="flex items-center gap-2 font-bold tracking-tight text-slate-900">
+          <span class="w-2.5 h-2.5 rounded-full bg-red-600 animate-pulse"></span>
+          <span>247STREAM</span>
+          <span class="text-[10px] uppercase px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 font-semibold">MCR v2</span>
+        </a>
+        <nav class="hidden md:flex items-center gap-1 text-sm">
+          {% set nav = [
+            ('mcr', '/', 'Master Control'),
+            ('rundown', '/rundown', 'Lịch phát & Ad'),
+            ('mam', '/mam', 'Media (MAM)'),
+            ('cg', '/cg', 'Graphic CG'),
+            ('live', '/live', 'Live Ingest'),
+            ('destinations', '/destinations', 'Đa đích phát'),
+            ('settings', '/settings', 'Cấu hình'),
+          ] %}
+          {% for key, href, label in nav %}
+            <a href="{{ href }}"
+               class="px-3 py-1.5 rounded-lg transition {% if page == key %}bg-blue-600 text-white font-semibold shadow-sm{% else %}text-slate-600 hover:bg-slate-100 hover:text-slate-900{% endif %}">
+              {{ label }}
+            </a>
+          {% endfor %}
+        </nav>
+      </div>
+      <div class="flex items-center gap-3 text-xs">
+        <span class="px-2.5 py-1 rounded-md bg-slate-100 border border-slate-200 text-slate-700 hidden sm:inline">
+          {{ user.username }} <span class="text-blue-600 font-semibold uppercase">({{ user.role }})</span>
+        </span>
+        <button onclick="fetch('/api/auth/logout',{method:'POST'}).then(()=>location.href='/login')" class="btn btn-ghost text-xs py-1 px-2.5">
+          Đăng xuất
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="flex-1 max-w-7xl w-full mx-auto px-4 py-5">
+    {% block content %}{% endblock %}
+  </main>
+
+  <div id="toast-box" class="fixed bottom-4 right-4 z-50 space-y-2"></div>
+  <script>
+    function toast(msg, kind = 'info') {
+      const box = document.getElementById('toast-box');
+      const el = document.createElement('div');
+      const colors = { ok: 'bg-emerald-600', err: 'bg-red-600', warn: 'bg-amber-600', info: 'bg-slate-800' };
+      el.className = `px-4 py-2.5 rounded-lg text-sm text-white shadow-lg ${colors[kind] || colors.info}`;
+      el.textContent = msg;
+      box.appendChild(el);
+      setTimeout(() => el.remove(), 3500);
+    }
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        headers: opts.body instanceof FormData ? undefined : { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+      if (res.status === 401) { location.href = '/login'; throw new Error('Unauthorized'); }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      return data;
+    }
+    function fmtDur(ms) {
+      if (!ms || ms <= 0) return '—';
+      const s = Math.floor(ms / 1000);
+      const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+      return h > 0 ? `${h}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}` : `${m}:${String(sec).padStart(2,'0')}`;
+    }
+  </script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

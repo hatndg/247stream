@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block title %}Thư viện Media (MAM) — 247stream{% endblock %}
+{% block content %}
+<div x-data="mamApp()" x-init="load()" class="space-y-4">
+  <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+    <!-- Upload Local -->
+    <form @submit.prevent="uploadFile" class="panel p-4 space-y-2.5 text-xs">
+      <h3 class="text-sm font-semibold text-slate-900">Tải video lên ổ cục bộ</h3>
+      <input type="text" x-model="up.title" placeholder="Tiêu đề (tùy chọn)" class="field" />
+      <select x-model="up.category" class="field">
+        <option value="program">Chương trình (program)</option>
+        <option value="ad">Quảng cáo (ad)</option>
+        <option value="filler">Lấp sóng (filler)</option>
+        <option value="slate">Slate dự phòng</option>
+        <option value="bumper">Hình hiệu / Bumper</option>
+      </select>
+      <input type="file" id="mam-file" accept="video/*,.ts,.mkv,.flv" required class="field" />
+      <label class="flex items-center gap-2 text-slate-700">
+        <input type="checkbox" x-model="up.auto_normalize" /> Chuẩn hóa sẵn sang 1080p25/30 (giảm CPU khi phát)
+      </label>
+      <button type="submit" class="btn btn-primary w-full">⬆ Tải lên & Quét Metadata</button>
+    </form>
+
+    <!-- Google Drive Import -->
+    <form @submit.prevent="addGDrive" class="panel p-4 space-y-2.5 text-xs">
+      <h3 class="text-sm font-semibold text-slate-900">Nhập từ Google Drive</h3>
+      <input type="text" x-model="gd.title" placeholder="Tiêu đề chương trình" required class="field" />
+      <input type="text" x-model="gd.url_or_id" placeholder="Link chia sẻ hoặc File ID Drive" required class="field" />
+      <select x-model="gd.category" class="field">
+        <option value="program">Chương trình</option>
+        <option value="ad">Quảng cáo</option>
+        <option value="filler">Filler</option>
+      </select>
+      <label class="flex items-center gap-2 text-slate-700">
+        <input type="checkbox" x-model="gd.download_now" /> Tải về cache ngay (tự xóa LRU khi đầy đĩa)
+      </label>
+      <button type="submit" class="btn btn-emerald w-full">☁ Thêm từ Google Drive</button>
+    </form>
+
+    <!-- URL Pull -->
+    <form @submit.prevent="addUrl" class="panel p-4 space-y-2.5 text-xs">
+      <h3 class="text-sm font-semibold text-slate-900">Thêm nguồn URL (HTTP/RTSP/HLS/RTMP)</h3>
+      <input type="text" x-model="ur.title" placeholder="Tên nguồn" required class="field" />
+      <input type="url" x-model="ur.url" placeholder="https://... hoặc rtsp://..." required class="field" />
+      <select x-model="ur.category" class="field">
+        <option value="program">Chương trình</option>
+        <option value="filler">Filler</option>
+      </select>
+      <button type="submit" class="btn btn-ghost w-full">🔗 Thêm nguồn URL</button>
+    </form>
+  </div>
+
+  <!-- Asset Table -->
+  <div class="panel p-4 space-y-3">
+    <div class="flex items-center justify-between flex-wrap gap-2">
+      <h2 class="text-sm font-semibold text-slate-900">Kho Media (MAM)</h2>
+      <div class="text-xs text-slate-600">
+        Dung lượng: <strong class="text-slate-900" x-text="disk.used_gb"></strong> / <span x-text="disk.quota_gb"></span> GB
+      </div>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="w-full text-xs text-left">
+        <thead class="text-slate-600 border-b border-slate-200 bg-slate-50">
+          <tr><th class="py-2 px-2">Tiêu đề</th><th>Nguồn</th><th>Loại</th><th>Thời lượng</th><th>Thông số</th><th>Trạng thái</th><th class="text-right px-2">Thao tác</th></tr>
+        </thead>
+        <tbody class="divide-y divide-slate-200">
+          <template x-for="a in assets" :key="a.id">
+            <tr class="hover:bg-slate-50">
+              <td class="py-2 px-2 text-slate-900 font-medium" x-text="a.title"></td>
+              <td class="uppercase text-slate-500" x-text="a.source_type"></td>
+              <td class="text-slate-700" x-text="a.category"></td>
+              <td class="text-slate-700" x-text="fmtDur(a.effective_duration_ms)"></td>
+              <td class="font-mono text-slate-500" x-text="a.width ? `${a.width}x${a.height}@${a.fps}` : '—'"></td>
+              <td>
+                <span class="px-2 py-0.5 rounded text-[10px] uppercase font-semibold"
+                      :class="a.status==='ready'?'bg-emerald-100 text-emerald-800':(a.status==='error'?'bg-red-100 text-red-800':'bg-amber-100 text-amber-800')"
+                      x-text="a.status"></span>
+              </td>
+              <td class="text-right px-2 space-x-2">
+                <template x-if="a.source_type==='gdrive' && !a.local_path">
+                  <button @click="dlDrive(a.id)" class="text-emerald-700 font-medium hover:underline">Tải</button>
+                </template>
+                <template x-if="a.local_path && !a.normalized_path">
+                  <button @click="norm(a.id)" class="text-blue-600 font-medium hover:underline">Normalize</button>
+                </template>
+                <button @click="del(a.id)" class="text-red-600 font-medium hover:underline">Xóa</button>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function mamApp() {
+  return {
+    assets: [], disk: { used_gb: 0, quota_gb: 32 },
+    up: { title: '', category: 'program', auto_normalize: false },
+    gd: { title: '', url_or_id: '', category: 'program', download_now: true },
+    ur: { title: '', url: '', category: 'program' },
+    async load() { const r = await api('/api/mam/assets'); this.assets = r.assets; this.disk = r.disk; },
+    async uploadFile() {
+      const f = document.getElementById('mam-file').files[0];
+      if (!f) return;
+      const fd = new FormData();
+      fd.append('file', f); fd.append('title', this.up.title); fd.append('category', this.up.category); fd.append('auto_normalize', this.up.auto_normalize);
+      await api('/api/mam/upload', { method: 'POST', body: fd });
+      this.up.title = ''; document.getElementById('mam-file').value = '';
+      toast('Đã tải lên thành công', 'ok'); await this.load();
+    },
+    async addGDrive() {
+      await api('/api/mam/gdrive', { method: 'POST', body: JSON.stringify(this.gd) });
+      this.gd.title = ''; this.gd.url_or_id = '';
+      toast('Đã thêm Google Drive asset', 'ok'); await this.load();
+    },
+    async addUrl() {
+      await api('/api/mam/url', { method: 'POST', body: JSON.stringify(this.ur) });
+      this.ur.title = ''; this.ur.url = '';
+      toast('Đã thêm URL nguồn', 'ok'); await this.load();
+    },
+    async dlDrive(id) { await api(`/api/mam/assets/${id}/download`, { method: 'POST' }); toast('Đang tải từ Drive...', 'info'); setTimeout(() => this.load(), 2000); },
+    async norm(id) { await api(`/api/mam/assets/${id}/normalize`, { method: 'POST' }); toast('Đang chuẩn hóa 1080p...', 'info'); setTimeout(() => this.load(), 2000); },
+    async del(id) { if (!confirm('Xóa file media này?')) return; await api(`/api/mam/assets/${id}`, { method: 'DELETE' }); await this.load(); },
+  };
+}
+</script>
+{% endblock %}

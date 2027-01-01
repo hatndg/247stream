@@ -1,0 +1,224 @@
+{% extends "base.html" %}
+{% block title %}Master Control Room — 247stream{% endblock %}
+{% block content %}
+<div x-data="mcrApp()" x-init="init()" class="space-y-4">
+  <!-- Alerts -->
+  <template x-for="w in state.warnings" :key="w">
+    <div class="p-3 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-sm flex items-center justify-between gap-2">
+      <span x-text="'⚠ ' + w"></span>
+      <div class="flex gap-2">
+        <button @click="emergency('720p25')" class="btn btn-amber text-xs py-1">Hạ xuống 720p25</button>
+        <button @click="emergency('passthrough')" class="btn btn-ghost text-xs py-1">Passthrough</button>
+      </div>
+    </div>
+  </template>
+
+  <!-- Top Tally Bar -->
+  <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+    <!-- Program Monitor -->
+    <div class="lg:col-span-2 panel p-4 space-y-3">
+      <div class="flex items-center justify-between flex-wrap gap-2">
+        <div class="flex items-center gap-3">
+          <span class="px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider"
+                :class="{
+                  'bg-red-600 text-white tally-on': state.on_air_state === 'PLAYLIST',
+                  'bg-emerald-600 text-white tally-live': state.on_air_state === 'LIVE_OVERRIDE',
+                  'bg-amber-600 text-white tally-ad': state.on_air_state === 'AD_BREAK',
+                  'bg-slate-700 text-white': state.on_air_state === 'SLATE_FILLER'
+                }"
+                x-text="state.on_air_state"></span>
+          <span class="text-sm font-semibold text-slate-900 truncate max-w-md" x-text="state.current_title"></span>
+        </div>
+        <div class="text-xs text-slate-500 font-mono">
+          <span x-text="state.elapsed_sec.toFixed(1) + 's'"></span>
+          <template x-if="state.expected_duration_ms > 0">
+            <span x-text="' / ' + fmtDur(state.expected_duration_ms)"></span>
+          </template>
+        </div>
+      </div>
+
+      <div class="aspect-video bg-black rounded-lg overflow-hidden border border-slate-300 relative shadow-inner">
+        <video id="pgm-video" class="w-full h-full object-contain" controls muted autoplay playsinline></video>
+        <div class="absolute top-2 right-2 px-2 py-0.5 rounded bg-black/75 text-[11px] font-mono text-slate-100">
+          PGM • <span x-text="state.compositor_fps + ' fps'"></span> •
+          <span x-text="state.compositor_speed + 'x'"></span> •
+          <span x-text="state.compositor_bitrate_kbps + ' kbps'"></span>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap gap-2">
+        <button @click="returnAuto()" class="btn btn-primary">↩ Quay lại Tự động</button>
+        <button @click="skip()" class="btn btn-ghost">⏭ Bỏ qua clip</button>
+        <button @click="restartComp()" class="btn btn-ghost">↻ Restart Master</button>
+        <button @click="reloadHls()" class="btn btn-ghost">📺 Tải lại Preview</button>
+        <span class="ml-auto text-xs text-slate-500 self-center">
+          Chế độ: <strong class="text-slate-900" x-text="state.master_mode"></strong>
+        </span>
+      </div>
+    </div>
+
+    <!-- Right Control Rack: Telemetry + Live Cut + CG Quick-Fire -->
+    <div class="space-y-4">
+      <!-- Resource Watchdog -->
+      <div class="panel p-4 space-y-3">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-slate-900">Tài nguyên (Altare Watchdog)</h3>
+          <span class="text-[11px] font-semibold px-2 py-0.5 rounded"
+                :class="state.mediamtx_running ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'"
+                x-text="state.mediamtx_running ? 'MediaMTX ON' : 'MediaMTX OFF'"></span>
+        </div>
+        <div class="space-y-2.5 text-xs text-slate-700">
+          <div>
+            <div class="flex justify-between mb-1"><span class="font-medium">CPU</span><span class="font-mono" x-text="state.cpu_percent + '%'"></span></div>
+            <div class="h-2 bg-slate-200 rounded overflow-hidden">
+              <div class="h-full transition-all"
+                   :class="state.cpu_alert==='crit'?'bg-red-500':(state.cpu_alert==='warn'?'bg-amber-500':'bg-blue-600')"
+                   :style="`width:${Math.min(100, state.cpu_percent)}%`"></div>
+            </div>
+          </div>
+          <div>
+            <div class="flex justify-between mb-1"><span class="font-medium">RAM</span><span class="font-mono" x-text="state.ram_used_mb + ' MB (' + state.ram_percent + '%)'"></span></div>
+            <div class="h-2 bg-slate-200 rounded overflow-hidden">
+              <div class="h-full bg-indigo-600" :style="`width:${Math.min(100, state.ram_percent)}%`"></div>
+            </div>
+          </div>
+          <div>
+            <div class="flex justify-between mb-1"><span class="font-medium">Đĩa MAM</span><span class="font-mono" x-text="state.disk_used_gb + ' / ' + state.disk_quota_gb + ' GB'"></span></div>
+            <div class="h-2 bg-slate-200 rounded overflow-hidden">
+              <div class="h-full bg-emerald-600" :style="`width:${Math.min(100, (state.disk_used_gb / Math.max(1, state.disk_quota_gb))*100)}%`"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Cutover Slots -->
+      <div class="panel p-4 space-y-2.5">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-slate-900">Cắt nóng Trực tiếp (Live Cut)</h3>
+          <a href="/live" class="text-xs text-blue-600 font-medium hover:underline">Quản lý →</a>
+        </div>
+        <template x-if="slots.length === 0">
+          <p class="text-xs text-slate-500">Chưa có Live Slot nào. Tạo trong mục Live Ingest.</p>
+        </template>
+        <template x-for="slot in slots" :key="slot.id">
+          <div class="flex items-center justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+            <div>
+              <div class="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                <span class="w-2 h-2 rounded-full" :class="slot.is_online ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'"></span>
+                <span x-text="slot.name"></span>
+              </div>
+              <div class="text-[10px] text-slate-500 font-mono" x-text="slot.ingest_path"></div>
+            </div>
+            <button @click="cutLive(slot.id)" class="btn btn-emerald text-xs py-1 px-2.5">CUT</button>
+          </div>
+        </template>
+      </div>
+
+      <!-- CG Quick Fire -->
+      <div class="panel p-4 space-y-2.5">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-slate-900">Đồ họa nhanh (CG On-Air)</h3>
+          <a href="/cg" class="text-xs text-blue-600 font-medium hover:underline">Studio →</a>
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <template x-for="cg in cgs" :key="cg.id">
+            <button @click="toggleCg(cg.id)"
+                    class="p-2.5 rounded-lg text-xs font-semibold border transition text-left"
+                    :class="cg.is_visible ? 'bg-red-600 border-red-600 text-white shadow-sm' : 'bg-slate-50 border-slate-200 text-slate-800 hover:bg-slate-100'">
+              <div class="truncate" x-text="cg.name"></div>
+              <div class="text-[10px] mt-0.5" :class="cg.is_visible ? 'text-red-100' : 'text-slate-500'" x-text="cg.is_visible ? '● ON AIR' : 'OFF'"></div>
+            </button>
+          </template>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Multi-Destination Live Matrix -->
+  <div class="panel p-4 space-y-3">
+    <div class="flex items-center justify-between">
+      <h3 class="text-sm font-semibold text-slate-900">Trạng thái Đa đích phát (Multi-Destination Fan-out)</h3>
+      <a href="/destinations" class="text-xs text-blue-600 font-medium hover:underline">Thêm / Cấu hình →</a>
+    </div>
+    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+      <template x-if="state.destinations.length === 0">
+        <p class="text-xs text-slate-500 col-span-full">Chưa có đích phát nào (YouTube, Facebook, Twitch, RTMP, SRT).</p>
+      </template>
+      <template x-for="d in state.destinations" :key="d.id">
+        <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold text-slate-900 truncate" x-text="d.name"></span>
+            <span class="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded"
+                  :class="{
+                    'bg-emerald-100 text-emerald-800': d.status === 'live',
+                    'bg-amber-100 text-amber-800': d.status === 'reconnecting' || d.status === 'connecting',
+                    'bg-red-100 text-red-800': d.status === 'error',
+                    'bg-slate-200 text-slate-700': d.status === 'stopped'
+                  }"
+                  x-text="d.status"></span>
+          </div>
+          <div class="text-[11px] text-slate-600 font-mono flex justify-between">
+            <span x-text="d.platform.toUpperCase() + ' / ' + d.protocol.toUpperCase()"></span>
+            <span x-text="d.bitrate_kbps + ' kbps'"></span>
+          </div>
+          <div class="text-[10px] text-slate-500 flex justify-between">
+            <span x-text="'Uptime: ' + d.uptime_sec + 's'"></span>
+            <span x-text="'Retry: ' + d.reconnect_count"></span>
+          </div>
+        </div>
+      </template>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function mcrApp() {
+  return {
+    state: {
+      on_air_state: 'SLATE_FILLER', current_title: 'Đang kết nối...', elapsed_sec: 0,
+      expected_duration_ms: 0, compositor_fps: 0, compositor_speed: 0, compositor_bitrate_kbps: 0,
+      master_mode: 'compositor', cpu_percent: 0, ram_percent: 0, ram_used_mb: 0,
+      disk_used_gb: 0, disk_quota_gb: 32, cpu_alert: 'ok', mediamtx_running: false,
+      destinations: [], warnings: []
+    },
+    slots: [], cgs: [], hls: null,
+    async init() {
+      await Promise.all([this.loadSlots(), this.loadCgs()]);
+      this.connectWs();
+      this.reloadHls();
+    },
+    connectWs() {
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const ws = new WebSocket(`${proto}://${location.host}/ws/telemetry`);
+      ws.onmessage = (e) => {
+        const msg = JSON.parse(e.data);
+        if (msg.type === 'state') this.state = { ...this.state, ...msg.data };
+      };
+      ws.onclose = () => setTimeout(() => this.connectWs(), 2000);
+    },
+    reloadHls() {
+      const v = document.getElementById('pgm-video');
+      const src = '/hls/master.m3u8?t=' + Date.now();
+      if (Hls.isSupported()) {
+        if (this.hls) this.hls.destroy();
+        this.hls = new Hls({ lowLatencyMode: true, liveSyncDurationCount: 2 });
+        this.hls.loadSource(src);
+        this.hls.attachMedia(v);
+      } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
+        v.src = src;
+      }
+    },
+    async loadSlots() { this.slots = await api('/api/live/slots'); },
+    async loadCgs() { this.cgs = (await api('/api/cg/templates')).templates; },
+    async cutLive(id) { await api(`/api/live/slots/${id}/cut`, { method: 'POST' }); toast('Đã gửi lệnh CUT TO LIVE', 'ok'); },
+    async returnAuto() { await api('/api/live/return', { method: 'POST' }); toast('Đã quay lại lịch tự động', 'ok'); },
+    async skip() { await api('/api/rundown/skip', { method: 'POST' }); toast('Đã bỏ qua clip hiện tại', 'info'); },
+    async restartComp() { await api('/api/system/compositor/restart', { method: 'POST' }); toast('Đang khởi động lại Master Compositor', 'warn'); },
+    async emergency(mode) { await api(`/api/system/emergency-profile?mode=${mode}`, { method: 'POST' }); toast('Đã chuyển chế độ: ' + mode, 'warn'); },
+    async toggleCg(id) { await api(`/api/cg/templates/${id}/toggle`, { method: 'POST' }); await this.loadCgs(); toast('Đã cập nhật Graphic On-Air', 'ok'); },
+  };
+}
+</script>
+{% endblock %}

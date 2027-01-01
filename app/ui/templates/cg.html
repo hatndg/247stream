@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block title %}Graphic Studio (CG) — 247stream{% endblock %}
+{% block content %}
+<div x-data="cgApp()" x-init="load()" class="space-y-4">
+  <div class="panel p-4 flex items-center justify-between flex-wrap gap-2">
+    <div>
+      <h2 class="text-sm font-semibold text-slate-900">Studio Đồ họa động (CG Engine)</h2>
+      <p class="text-xs text-slate-600">
+        Engine: <strong class="text-blue-600" x-text="backend"></strong> •
+        On-Demand HTML Render: <strong :class="htmlAvail ? 'text-emerald-700' : 'text-amber-700'" x-text="htmlAvail ? 'Sẵn sàng' : 'Chưa cài Playwright (dùng Native siêu nhẹ)'"></strong>
+      </p>
+    </div>
+    <button @click="createNew()" class="btn btn-primary text-xs">+ Tạo Graphic mới</button>
+  </div>
+
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <template x-for="cg in templates" :key="cg.id">
+      <div class="panel p-4 space-y-3 text-xs">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <div class="text-sm font-semibold text-slate-900" x-text="cg.name"></div>
+            <div class="text-[11px] text-slate-500 uppercase" x-text="cg.cg_type + ' • Layer ' + cg.layer_index + ' • ' + cg.backend"></div>
+          </div>
+          <button @click="toggle(cg.id)" class="btn text-xs"
+                  :class="cg.is_visible ? 'btn-danger' : 'btn-emerald'"
+                  x-text="cg.is_visible ? '● TẮT ON-AIR' : 'BẬT ON-AIR'"></button>
+        </div>
+
+        <div class="grid grid-cols-4 gap-2">
+          <div><label class="text-slate-600 font-medium">X</label><input type="number" x-model.number="cg.position_x" class="field" /></div>
+          <div><label class="text-slate-600 font-medium">Y</label><input type="number" x-model.number="cg.position_y" class="field" /></div>
+          <div><label class="text-slate-600 font-medium">W</label><input type="number" x-model.number="cg.width" class="field" /></div>
+          <div><label class="text-slate-600 font-medium">H</label><input type="number" x-model.number="cg.height" class="field" /></div>
+        </div>
+
+        <template x-if="cg.cg_type === 'lower_third'">
+          <div class="space-y-2">
+            <input x-model="cg.config.title" placeholder="Tiêu đề (Tên nhân vật)" class="field" />
+            <input x-model="cg.config.subtitle" placeholder="Phụ đề / Chức danh" class="field" />
+          </div>
+        </template>
+
+        <template x-if="cg.cg_type === 'ticker' || cg.cg_type === 'breaking_news'">
+          <div class="space-y-2">
+            <input x-model="cg.config.label" placeholder="Nhãn (VD: TIN MỚI / TIN KHẨN)" class="field" />
+            <textarea x-model="cg.config.text" rows="2" placeholder="Nội dung chữ chạy..." class="field"></textarea>
+          </div>
+        </template>
+
+        <template x-if="cg.cg_type === 'clock'">
+          <div class="grid grid-cols-2 gap-2">
+            <input x-model="cg.config.label" placeholder="Nhãn (LIVE)" class="field" />
+            <input x-model="cg.config.format" placeholder="%H:%M:%S" class="field" />
+          </div>
+        </template>
+
+        <template x-if="cg.cg_type === 'logo' || cg.cg_type === 'html_custom'">
+          <div class="space-y-2">
+            <input type="file" :id="'cg-file-' + cg.id" accept=".png,.apng,.gif,.webp,.webm,.mov" class="field" />
+            <button @click="uploadAsset(cg.id)" class="btn btn-ghost text-xs">⬆ Tải Logo / Asset Alpha</button>
+          </div>
+        </template>
+
+        <template x-if="cg.cg_type === 'html_custom'">
+          <div class="space-y-2">
+            <textarea x-model="cg.html_source" rows="4" placeholder="<div>HTML/CSS Overlay...</div>" class="field font-mono text-[11px]"></textarea>
+            <button @click="renderHtml(cg.id)" class="btn btn-amber text-xs">Render HTML → PNG Cache</button>
+          </div>
+        </template>
+
+        <div class="flex justify-between items-center pt-1">
+          <button @click="save(cg)" class="btn btn-primary text-xs">💾 Lưu & Cập nhật Live</button>
+          <button @click="del(cg.id)" class="text-red-600 font-medium hover:underline text-xs">Xóa</button>
+        </div>
+      </div>
+    </template>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function cgApp() {
+  return {
+    templates: [], backend: 'native', htmlAvail: false,
+    async load() {
+      const r = await api('/api/cg/templates');
+      this.templates = r.templates; this.backend = r.backend; this.htmlAvail = r.html_ondemand_available;
+    },
+    async toggle(id) { await api(`/api/cg/templates/${id}/toggle`, { method: 'POST' }); await this.load(); toast('Đã cập nhật trạng thái On-Air', 'ok'); },
+    async save(cg) {
+      await api(`/api/cg/templates/${cg.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          position_x: cg.position_x, position_y: cg.position_y, width: cg.width, height: cg.height,
+          config: cg.config, html_source: cg.html_source
+        })
+      });
+      toast('Đã cập nhật Graphic trực tiếp', 'ok');
+    },
+    async createNew() {
+      const name = prompt('Tên mẫu Graphic (VD: Logo kênh, Lower-Third khách mời):');
+      if (!name) return;
+      const cg_type = prompt('Loại (logo | lower_third | ticker | clock | breaking_news | html_custom):', 'logo') || 'logo';
+      await api('/api/cg/templates', { method: 'POST', body: JSON.stringify({ name, cg_type, config: {} }) });
+      await this.load(); toast('Đã tạo mẫu CG', 'ok');
+    },
+    async uploadAsset(id) {
+      const el = document.getElementById('cg-file-' + id);
+      if (!el.files[0]) return toast('Chọn file ảnh/webm trước', 'err');
+      const fd = new FormData(); fd.append('file', el.files[0]);
+      await api(`/api/cg/templates/${id}/upload-asset`, { method: 'POST', body: fd });
+      toast('Đã tải asset CG lên', 'ok'); await this.load();
+    },
+    async renderHtml(id) {
+      try {
+        await api(`/api/cg/templates/${id}/render-html`, { method: 'POST' });
+        toast('Đã render HTML → PNG cache thành công!', 'ok');
+        await this.load();
+      } catch (e) { toast(e.message, 'warn'); }
+    },
+    async del(id) { if (!confirm('Xóa mẫu graphic này?')) return; await api(`/api/cg/templates/${id}`, { method: 'DELETE' }); await this.load(); },
+  };
+}
+</script>
+{% endblock %}

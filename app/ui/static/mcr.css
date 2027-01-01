@@ -1,0 +1,71 @@
+:root {
+  color-scheme: light;
+}
+body {
+  background: #f1f5f9;
+  color: #0f172a;
+  font-family: "Inter", "DejaVu Sans", system-ui, -apple-system, sans-serif;
+}
+.panel {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+.subpanel {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+.tally-on {
+  box-shadow: 0 0 14px rgba(220, 38, 38, 0.35);
+}
+.tally-live {
+  box-shadow: 0 0 14px rgba(5, 150, 105, 0.35);
+}
+.tally-ad {
+  box-shadow: 0 0 14px rgba(217, 119, 6, 0.35);
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 0.45rem 0.85rem;
+  border-radius: 8px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  transition: all 0.15s ease;
+  cursor: pointer;
+}
+.btn-primary { background: #2563eb; color: #fff; }
+.btn-primary:hover { background: #1d4ed8; }
+.btn-danger { background: #dc2626; color: #fff; }
+.btn-danger:hover { background: #b91c1c; }
+.btn-emerald { background: #059669; color: #fff; }
+.btn-emerald:hover { background: #047857; }
+.btn-amber { background: #d97706; color: #fff; }
+.btn-amber:hover { background: #b45309; }
+.btn-ghost { background: #f1f5f9; color: #1e293b; border: 1px solid #cbd5e1; }
+.btn-ghost:hover { background: #e2e8f0; }
+.field {
+  width: 100%;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  color: #0f172a;
+  font-size: 0.875rem;
+}
+.field::placeholder {
+  color: #94a3b8;
+}
+.field:focus {
+  outline: none;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
+}
+.sortable-ghost {
+  opacity: 0.45;
+  background: #dbeafe !important;
+}
