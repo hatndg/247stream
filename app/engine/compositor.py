@@ -57,6 +57,7 @@ class MasterCompositor:
 
     def build_command(self) -> list[str]:
         settings = get_settings()
+        is_live = state_hub.snapshot.on_air_state == "LIVE_OVERRIDE"
         with db_session() as db:
             w = int(get_setting(db, "master_width", settings.master_width))
             h = int(get_setting(db, "master_height", settings.master_height))
@@ -66,19 +67,12 @@ class MasterCompositor:
             preset = str(get_setting(db, "x264_preset", settings.x264_preset))
             threads = int(get_setting(db, "x264_threads", settings.x264_threads))
             mode = str(get_setting(db, "master_mode", settings.master_mode))
-            overlay_rows = list(
-                db.execute(
-                    select(CgTemplate)
-                    .where(
-                        CgTemplate.is_visible.is_(True),
-                        CgTemplate.cached_asset_path.is_not(None),
-                    )
-                    .order_by(CgTemplate.layer_index)
-                )
-                .scalars()
-                .all()
+            tz_name = str(get_setting(db, "timezone", settings.timezone))
+            all_cg = list(
+                db.execute(select(CgTemplate).order_by(CgTemplate.layer_index, CgTemplate.id)).scalars().all()
             )
 
+        self._last_tz = tz_name
         state_hub.update(master_mode=mode)
         settings.hls_dir.mkdir(parents=True, exist_ok=True)
         hls_path = settings.hls_dir / "master.m3u8"
@@ -89,6 +83,53 @@ class MasterCompositor:
         if not native_cg_manager.ass_path.exists():
             native_cg_manager.sync_from_db()
 
+        def _parse_cfg(row: CgTemplate) -> dict:
+            import json
+            try:
+                return json.loads(row.config_json or "{}")
+            except Exception:
+                return {}
+
+        def _overlay_xy(anchor: str, px: int, py: int) -> tuple[str, str]:
+            if anchor == "top_right":
+                return f"W-w-{px}", f"{py}"
+            if anchor == "bottom_left":
+                return f"{px}", f"H-h-{py}"
+            if anchor == "bottom_right":
+                return f"W-w-{px}", f"H-h-{py}"
+            return f"{px}", f"{py}"
+
+        def _clock_xy(anchor: str, px: int, py: int) -> tuple[str, str]:
+            if anchor == "top_right":
+                return f"w-tw-{px}", f"{py}"
+            if anchor == "bottom_left":
+                return f"{px}", f"h-th-{py}"
+            if anchor == "bottom_right":
+                return f"w-tw-{px}", f"h-th-{py}"
+            return f"{px}", f"{py}"
+
+        # Smart Normal <-> Live channel logo selection
+        has_live_logo = any(
+            r.cg_type == "logo_live" and r.is_visible and r.cached_asset_path and os.path.exists(r.cached_asset_path)
+            for r in all_cg
+        )
+        valid_overlays: list[CgTemplate] = []
+        for r in all_cg:
+            if r.cg_type == "clock":
+                continue
+            if not r.is_visible or not r.cached_asset_path or not os.path.exists(r.cached_asset_path):
+                continue
+            cfg = _parse_cfg(r)
+            auto_sw = bool(cfg.get("auto_switch", True))
+            if r.cg_type == "logo" and auto_sw and is_live and has_live_logo:
+                continue
+            if r.cg_type == "logo_live" and auto_sw and not is_live:
+                continue
+            valid_overlays.append(r)
+        valid_overlays = valid_overlays[:3]  # cap extra alpha inputs for Altare CPU headroom
+
+        clock_row = next((r for r in all_cg if r.cg_type == "clock" and r.is_visible), None)
+
         cmd = [
             settings.ffmpeg_bin,
             "-hide_banner",
@@ -98,10 +139,6 @@ class MasterCompositor:
             "-thread_queue_size", "1024",
             "-i", udp_in,
         ]
-
-        valid_overlays = [
-            r for r in overlay_rows if r.cached_asset_path and os.path.exists(r.cached_asset_path)
-        ][:3]  # cap extra alpha inputs for Altare CPU headroom
 
         if mode == "passthrough":
             cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"]
@@ -117,18 +154,70 @@ class MasterCompositor:
             ]
             last_label = "base"
             for idx, ov in enumerate(valid_overlays, start=1):
+                cfg = _parse_cfg(ov)
                 nxt = f"vov{idx}"
+                src_chain: list[str] = []
                 if ov.width > 0 and ov.height > 0:
-                    filter_parts.append(f"[{idx}:v]scale={ov.width}:{ov.height}[ovimg{idx}]")
+                    src_chain.append(f"scale={ov.width}:{ov.height}")
+                elif ov.width > 0:
+                    src_chain.append(f"scale={ov.width}:-1")
+                elif ov.height > 0:
+                    src_chain.append(f"scale=-1:{ov.height}")
+
+                opacity = float(cfg.get("opacity", 1.0))
+                opacity = max(0.05, min(1.0, opacity))
+                if opacity < 0.99:
+                    src_chain.append(f"format=rgba,colorchannelmixer=aa={opacity:.2f}")
+
+                if src_chain:
+                    filter_parts.append(f"[{idx}:v]{','.join(src_chain)}[ovimg{idx}]")
                     src_lbl = f"ovimg{idx}"
                 else:
                     src_lbl = f"{idx}:v"
-                filter_parts.append(f"[{last_label}][{src_lbl}]overlay=x={ov.position_x}:y={ov.position_y}[{nxt}]")
+
+                ox, oy = _overlay_xy(str(cfg.get("anchor", "custom")), ov.position_x, ov.position_y)
+                filter_parts.append(f"[{last_label}][{src_lbl}]overlay=x={ox}:y={oy}[{nxt}]")
                 last_label = nxt
 
+            # Render ASS CG layers (ticker, lower-third, breaking news)
             filter_parts.append(
-                f"[{last_label}]ass=filename='{ass_escaped}':fontsdir='{fonts_escaped}'[vout]"
+                f"[{last_label}]ass=filename='{ass_escaped}':fontsdir='{fonts_escaped}'[vass]"
             )
+            last_label = "vass"
+
+            # Render REAL-TIME ticking clock directly via FFmpeg drawtext (NEVER freezes!)
+            if clock_row is not None:
+                from app.cg.native import resolve_font_file
+                ccfg = _parse_cfg(clock_row)
+                raw_fmt = str(ccfg.get("format") or "%H:%M:%S")
+                if ccfg.get("show_date"):
+                    raw_fmt = "%d/%m %H:%M:%S"
+                font_name = str(ccfg.get("font_name") or "Myriad Pro")
+                font_file = resolve_font_file(font_name, Path(settings.fonts_dir))
+                font_opt = (
+                    f"fontfile='{font_file.replace(chr(92), '/').replace(':', chr(92) + ':')}'"
+                    if font_file
+                    else f"font='{font_name}'"
+                )
+                fs = max(10, int(ccfg.get("font_size") or 24))
+                color = str(ccfg.get("color") or "#FFFFFF").replace("#", "0x")
+                shad_alpha = max(0.0, min(1.0, float(ccfg.get("shadow_opacity", 0.75))))
+                cx, cy = _clock_xy(str(ccfg.get("anchor", "bottom_left")), clock_row.position_x, clock_row.position_y)
+                if raw_fmt == "%H:%M:%S":
+                    text_opt = "text='%{localtime\\:%X}'"
+                else:
+                    clk_file = str(native_cg_manager.clock_text_path.resolve()).replace("\\", "/").replace(":", "\\:")
+                    text_opt = f"textfile='{clk_file}':reload=1"
+                filter_parts.append(
+                    f"[{last_label}]drawtext={font_opt}:{text_opt}:"
+                    f"fontsize={fs}:fontcolor={color}:"
+                    f"shadowcolor=black@{shad_alpha:.2f}:shadowx=1:shadowy=1:"
+                    f"x={cx}:y={cy}[vout]"
+                )
+                last_label = "vout"
+            else:
+                filter_parts.append(f"[{last_label}]null[vout]")
+
             cmd += [
                 "-filter_complex", ";".join(filter_parts),
                 "-map", "[vout]",
@@ -169,12 +258,16 @@ class MasterCompositor:
             self._restart_event.clear()
             cmd = self.build_command()
             try:
+                proc_env = os.environ.copy()
+                proc_env["TZ"] = getattr(self, "_last_tz", get_settings().timezone)
+                proc_env["LC_TIME"] = "C"
                 self._proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
                     bufsize=1,
+                    env=proc_env,
                 )
                 def _drain_stderr(pipe):
                     try:

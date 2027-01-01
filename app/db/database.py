@@ -144,19 +144,58 @@ def seed_defaults(session: Session) -> None:
         session.add_all(
             [
                 CgTemplate(
+                    name="Logo kênh (Thường)",
+                    cg_type="logo",
+                    backend="native",
+                    layer_index=6,
+                    position_x=40,
+                    position_y=32,
+                    width=160,
+                    height=0,
+                    config_json=json.dumps(
+                        {
+                            "anchor": "top_right",
+                            "opacity": 0.9,
+                            "auto_switch": True,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    is_visible=True,
+                ),
+                CgTemplate(
+                    name="Logo kênh (LIVE)",
+                    cg_type="logo_live",
+                    backend="native",
+                    layer_index=6,
+                    position_x=40,
+                    position_y=32,
+                    width=160,
+                    height=0,
+                    config_json=json.dumps(
+                        {
+                            "anchor": "top_right",
+                            "opacity": 0.95,
+                            "auto_switch": True,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    is_visible=True,
+                ),
+                CgTemplate(
                     name="Đồng hồ phát sóng",
                     cg_type="clock",
                     backend="native",
-                    layer_index=3,
-                    position_x=48,
-                    position_y=36,
+                    layer_index=7,
+                    position_x=24,
+                    position_y=20,
                     config_json=json.dumps(
                         {
                             "format": "%H:%M:%S",
-                            "label": "LIVE",
-                            "font_size": 34,
+                            "font_name": "Myriad Pro",
+                            "font_size": 24,
                             "color": "#FFFFFF",
-                            "bg_color": "#C62828",
+                            "shadow_opacity": 0.75,
+                            "anchor": "bottom_left",
                             "show_date": False,
                         },
                         ensure_ascii=False,
@@ -231,3 +270,57 @@ def seed_defaults(session: Session) -> None:
                 ),
             ]
         )
+    else:
+        # Upgrade existing DBs cleanly: ensure dual logo slots exist & migrate old red LIVE clock
+        if not session.execute(select(CgTemplate).where(CgTemplate.cg_type == "logo")).scalar_one_or_none():
+            session.add(
+                CgTemplate(
+                    name="Logo kênh (Thường)",
+                    cg_type="logo",
+                    backend="native",
+                    layer_index=6,
+                    position_x=40,
+                    position_y=32,
+                    width=160,
+                    height=0,
+                    config_json=json.dumps({"anchor": "top_right", "opacity": 0.9, "auto_switch": True}, ensure_ascii=False),
+                    is_visible=True,
+                )
+            )
+        if not session.execute(select(CgTemplate).where(CgTemplate.cg_type == "logo_live")).scalar_one_or_none():
+            session.add(
+                CgTemplate(
+                    name="Logo kênh (LIVE)",
+                    cg_type="logo_live",
+                    backend="native",
+                    layer_index=6,
+                    position_x=40,
+                    position_y=32,
+                    width=160,
+                    height=0,
+                    config_json=json.dumps({"anchor": "top_right", "opacity": 0.95, "auto_switch": True}, ensure_ascii=False),
+                    is_visible=True,
+                )
+            )
+        clk = session.execute(select(CgTemplate).where(CgTemplate.cg_type == "clock")).scalars().first()
+        if clk:
+            try:
+                ccfg = json.loads(clk.config_json or "{}")
+            except json.JSONDecodeError:
+                ccfg = {}
+            if ccfg.get("label") == "LIVE" and ccfg.get("bg_color") == "#C62828":
+                clk.position_x = 24
+                clk.position_y = 20
+                clk.config_json = json.dumps(
+                    {
+                        "format": "%H:%M:%S",
+                        "font_name": "Myriad Pro",
+                        "font_size": 24,
+                        "color": "#FFFFFF",
+                        "shadow_opacity": 0.75,
+                        "anchor": "bottom_left",
+                        "show_date": False,
+                    },
+                    ensure_ascii=False,
+                )
+

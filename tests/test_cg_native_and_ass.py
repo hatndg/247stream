@@ -35,3 +35,56 @@ def test_cg_api_toggle_and_update(app_client):
     ass_file = settings.cg_runtime_dir / "active_cg.ass"
     assert ass_file.exists()
     assert "MC MINH ANH" in ass_file.read_text("utf-8")
+
+
+def test_live_clock_and_dual_logo_switching(app_client, tmp_path):
+    from app.db.database import db_session
+    from app.db.models import CgTemplate
+    from app.engine.compositor import compositor
+    from app.engine.state import state_hub
+
+    _client, _settings = app_client
+    normal_png = tmp_path / "logo_normal.png"
+    live_png = tmp_path / "logo_live.png"
+    normal_png.write_bytes(b"png1")
+    live_png.write_bytes(b"png2")
+
+    with db_session() as db:
+        logo = db.query(CgTemplate).filter(CgTemplate.cg_type == "logo").first()
+        logo_live = db.query(CgTemplate).filter(CgTemplate.cg_type == "logo_live").first()
+        assert logo is not None and logo_live is not None
+        logo.cached_asset_path = str(normal_png)
+        logo.width = 180
+        logo.height = 0
+        logo.config_json = '{"anchor": "top_right", "opacity": 0.8, "auto_switch": true}'
+        logo_live.cached_asset_path = str(live_png)
+        logo_live.width = 200
+        logo_live.height = 60
+        logo_live.config_json = '{"anchor": "top_left", "opacity": 0.95, "auto_switch": true}'
+
+    # Normal PLAYLIST mode uses regular logo + bottom-left live ticking drawtext clock
+    state_hub.update(on_air_state="PLAYLIST")
+    cmd_norm = compositor.build_command()
+    fc_norm = cmd_norm[cmd_norm.index("-filter_complex") + 1]
+    assert str(normal_png) in cmd_norm
+    assert str(live_png) not in cmd_norm
+    assert "scale=180:-1" in fc_norm
+    assert "colorchannelmixer=aa=0.80" in fc_norm
+    assert "overlay=x=W-w-40:y=32" in fc_norm
+    assert "%{localtime\\:%X}" in fc_norm
+    assert "x=24:y=h-th-20" in fc_norm
+    assert "shadowcolor=black@0.75" in fc_norm
+    assert "LIVE" not in fc_norm
+
+    # LIVE_OVERRIDE mode automatically swaps to logo_live
+    state_hub.update(on_air_state="LIVE_OVERRIDE")
+    cmd_live = compositor.build_command()
+    fc_live = cmd_live[cmd_live.index("-filter_complex") + 1]
+    assert str(live_png) in cmd_live
+    assert str(normal_png) not in cmd_live
+    assert "scale=200:60" in fc_live
+    assert "overlay=x=40:y=32" in fc_live
+
+    # Restore clean state
+    state_hub.update(on_air_state="SLATE_FILLER")
+

@@ -44,6 +44,35 @@ def _format_ass_time(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
+def resolve_font_file(font_name: str, fonts_dir: Path | None = None) -> str | None:
+    """Look up a font file matching font_name in data/fonts/ first, then system fontconfig."""
+    import subprocess
+    search_dir = fonts_dir or Path(get_settings().fonts_dir)
+    needle = "".join(ch for ch in (font_name or "").lower() if ch.isalnum())
+    if search_dir.exists() and needle:
+        for ext in ("*.otf", "*.ttf", "*.OTF", "*.TTF"):
+            for f in sorted(search_dir.glob(ext)):
+                stem = "".join(ch for ch in f.stem.lower() if ch.isalnum())
+                if needle in stem or stem in needle:
+                    return str(f.resolve())
+    try:
+        res = subprocess.run(
+            ["fc-match", "-f", "%{file}|%{family}", font_name],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        if res.returncode == 0 and "|" in res.stdout:
+            fpath, fam = res.stdout.strip().split("|", 1)
+            fam_norm = "".join(ch for ch in fam.lower() if ch.isalnum())
+            if fpath and os.path.exists(fpath):
+                # Prefer exact match if found; otherwise return system fallback file
+                if not needle or needle in fam_norm:
+                    return fpath
+                return fpath
+    except Exception:
+        pass
+    return None
+
+
 def generate_ass_document(
     layers: list[ActiveCgLayer],
     width: int = 1920,
@@ -51,6 +80,7 @@ def generate_ass_document(
     tz_name: str = "Asia/Ho_Chi_Minh",
     now_dt: datetime | None = None,
     font_name: str = "DejaVu Sans",
+    exclude_types: set[str] | None = None,
 ) -> str:
     """Generate a UTF-8 ASS v4+ broadcast graphics document supporting Vietnamese text,
     clock badge, scrolling ticker, lower-third, and breaking news banners."""
@@ -59,6 +89,7 @@ def generate_ass_document(
     except Exception:
         tz = ZoneInfo("UTC")
     now = (now_dt or datetime.now(tz)).astimezone(tz)
+    excluded = exclude_types or set()
 
     header = f"""[Script Info]
 Title: 247stream Dynamic Broadcast CG
@@ -88,7 +119,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         )
 
     for layer in sorted(layers, key=lambda l: l.layer_index):
-        if not layer.is_visible:
+        if not layer.is_visible or layer.cg_type in excluded:
             continue
         cfg = layer.config or {}
         li = max(1, layer.layer_index) * 10
@@ -99,22 +130,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if cfg.get("show_date"):
                 fmt = "%d/%m %H:%M:%S"
             time_str = _escape_ass(now.strftime(fmt))
-            label = _escape_ass(str(cfg.get("label") or "LIVE"))
-            fs = int(cfg.get("font_size") or 32)
-            bg = str(cfg.get("bg_color") or "#C62828")
+            fs = int(cfg.get("font_size") or 24)
             fg = _hex_to_ass_color(str(cfg.get("color") or "#FFFFFF"), 0)
-            lbl_w = max(92, len(label) * int(fs * 0.65) + 28)
-            clk_w = max(160, len(time_str) * int(fs * 0.62) + 32)
-            bh = fs + 24
-            events.append(rect_event(li, x, y, lbl_w, bh, bg, 10))
-            events.append(rect_event(li, x + lbl_w, y, clk_w, bh, "#0F172A", 35))
+            fn = _escape_ass(str(cfg.get("font_name") or font_name))
             events.append(
                 f"Dialogue: {li + 1},{start},{end},Default,,0,0,0,,"
-                f"{{\\pos({x + lbl_w // 2},{y + bh // 2})\\an5\\fs{max(20, fs - 4)}\\1c{fg}\\b1}}{label}"
-            )
-            events.append(
-                f"Dialogue: {li + 1},{start},{end},Default,,0,0,0,,"
-                f"{{\\pos({x + lbl_w + clk_w // 2},{y + bh // 2})\\an5\\fs{fs}\\1c{fg}\\b1}}{time_str}"
+                f"{{\\pos({x},{height - y})\\an1\\fn{fn}\\fs{fs}\\1c{fg}\\bord0\\shad2\\4c&H40000000&}}{time_str}"
             )
 
         elif layer.cg_type == "lower_third":
@@ -265,7 +286,10 @@ class NativeCgManager:
     ) -> None:
         with self._lock:
             self.ass_path.parent.mkdir(parents=True, exist_ok=True)
-            ass_content = generate_ass_document(layers, width=width, height=height, tz_name=tz_name)
+            ass_content = generate_ass_document(
+                layers, width=width, height=height, tz_name=tz_name,
+                exclude_types={"clock", "logo", "logo_live"},
+            )
             tmp_ass = self.ass_path.with_suffix(".ass.tmp")
             tmp_ass.write_text(ass_content, encoding="utf-8")
             os.replace(tmp_ass, self.ass_path)
@@ -279,8 +303,9 @@ class NativeCgManager:
             clock_val = ""
             if clock_layer:
                 fmt = str(clock_layer.config.get("format") or "%H:%M:%S")
-                lbl = str(clock_layer.config.get("label") or "LIVE")
-                clock_val = f"{lbl}  {datetime.now(tz).strftime(fmt)}"
+                if clock_layer.config.get("show_date"):
+                    fmt = "%d/%m %H:%M:%S"
+                clock_val = datetime.now(tz).strftime(fmt)
             tmp_clk = self.clock_text_path.with_suffix(".tmp")
             tmp_clk.write_text(clock_val, encoding="utf-8")
             os.replace(tmp_clk, self.clock_text_path)

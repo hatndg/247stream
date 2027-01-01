@@ -69,17 +69,49 @@ class CgUpdateRequest(BaseModel):
     is_visible: bool | None = None
 
 
+def _maybe_restart_compositor(cg_type: str) -> None:
+    if cg_type in ("clock", "logo", "logo_live", "html_custom"):
+        try:
+            from app.engine.compositor import compositor
+            compositor.restart()
+        except Exception:
+            pass
+
+
 @router.get("/templates")
 def list_templates(
     _: User = Depends(require_role("viewer")),
     db: Session = Depends(get_db),
 ):
     rows = db.execute(select(CgTemplate).order_by(CgTemplate.layer_index, CgTemplate.id)).scalars().all()
+    fonts_dir = Path(get_settings().fonts_dir)
+    fonts = sorted(f.name for f in fonts_dir.glob("*") if f.suffix.lower() in (".ttf", ".otf")) if fonts_dir.exists() else []
     return {
         "templates": [_serialize(r) for r in rows],
         "backend": get_settings().cg_backend,
         "html_ondemand_available": playwright_available(),
+        "fonts": fonts,
     }
+
+
+@router.post("/fonts/upload")
+async def upload_font(
+    file: UploadFile = File(...),
+    user: User = Depends(require_role("editor")),
+    db: Session = Depends(get_db),
+):
+    name = os.path.basename(file.filename or "font.ttf")
+    ext = Path(name).suffix.lower()
+    if ext not in (".ttf", ".otf"):
+        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ file font .ttf hoặc .otf")
+    out_path = Path(get_settings().fonts_dir) / name
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("wb") as f:
+        while chunk := await file.read(1024 * 256):
+            f.write(chunk)
+    record_audit(db, user, "cg_upload_font", f"file={name}")
+    _maybe_restart_compositor("clock")
+    return {"ok": True, "font": name}
 
 
 @router.post("/templates")
@@ -135,8 +167,10 @@ def update_template(
         tpl.html_source = payload.html_source
     if payload.is_visible is not None:
         tpl.is_visible = payload.is_visible
+    cg_type = tpl.cg_type
     db.commit()
     native_cg_manager.sync_from_db()
+    _maybe_restart_compositor(cg_type)
     record_audit(db, user, "cg_update", f"id={tpl.id} visible={tpl.is_visible}")
     return _serialize(tpl)
 
@@ -151,8 +185,10 @@ def toggle_template(
     if not tpl:
         raise HTTPException(status_code=404, detail="Không tìm thấy mẫu CG")
     tpl.is_visible = not tpl.is_visible
+    cg_type = tpl.cg_type
     db.commit()
     native_cg_manager.sync_from_db()
+    _maybe_restart_compositor(cg_type)
     record_audit(db, user, "cg_toggle", f"id={tpl.id} visible={tpl.is_visible}")
     return _serialize(tpl)
 
@@ -172,8 +208,10 @@ def render_html_template(
         raise HTTPException(status_code=501, detail=str(exc))
     tpl.cached_asset_path = str(out_path)
     tpl.backend = "html_ondemand"
+    cg_type = tpl.cg_type
     db.commit()
     native_cg_manager.sync_from_db()
+    _maybe_restart_compositor(cg_type)
     record_audit(db, user, "cg_render_html", f"id={tpl.id}")
     return _serialize(tpl)
 
@@ -197,8 +235,10 @@ async def upload_cg_asset(
         while chunk := await file.read(1024 * 256):
             f.write(chunk)
     tpl.cached_asset_path = str(out_path)
+    cg_type = tpl.cg_type
     db.commit()
     native_cg_manager.sync_from_db()
+    _maybe_restart_compositor(cg_type)
     record_audit(db, user, "cg_upload_asset", f"id={tpl.id} file={out_path.name}")
     return _serialize(tpl)
 
@@ -212,6 +252,7 @@ def delete_template(
     tpl = db.get(CgTemplate, tpl_id)
     if not tpl:
         raise HTTPException(status_code=404, detail="Không tìm thấy mẫu CG")
+    cg_type = tpl.cg_type
     if tpl.cached_asset_path and os.path.exists(tpl.cached_asset_path):
         try:
             os.remove(tpl.cached_asset_path)
@@ -220,5 +261,6 @@ def delete_template(
     db.delete(tpl)
     db.commit()
     native_cg_manager.sync_from_db()
+    _maybe_restart_compositor(cg_type)
     record_audit(db, user, "cg_delete", f"id={tpl_id}")
     return {"ok": True}

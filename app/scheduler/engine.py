@@ -183,6 +183,11 @@ class PlayoutScheduler:
             started_at_ts=time.time(),
             expected_duration_ms=0,
         )
+        try:
+            from app.engine.compositor import compositor
+            compositor.restart()
+        except Exception:
+            pass
 
         # Keep trying briefly inside grace timeout if live reconnects
         while not self._stop_event.is_set() and not state_hub.manual_return_event.is_set():
@@ -198,7 +203,12 @@ class PlayoutScheduler:
                 break
 
         self._log_as_run("live_override", f"LIVE: {name}", ingest_path, started, reason=reason)
-        state_hub.update(current_live_slot_id=None)
+        state_hub.update(current_live_slot_id=None, on_air_state=OnAirState.PLAYLIST.value)
+        try:
+            from app.engine.compositor import compositor
+            compositor.restart()
+        except Exception:
+            pass
 
     def _play_ad_block(self, item_id: int, ad_block_id: int) -> None:
         settings = get_settings()
