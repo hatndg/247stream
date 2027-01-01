@@ -8,6 +8,7 @@ import time
 import uuid
 import secrets
 import queue
+import select
 from urllib.parse import urlparse
 import psutil
 # Thư viện cho mã hóa
@@ -541,6 +542,9 @@ def _terminate_proc(proc, timeout: float = 2.0, close_stdin: bool = False):
         except Exception:
             pass
 
+INGEST_TIMEOUT_SEC = max(2, int(os.environ.get("INGEST_TIMEOUT", 5)))
+INGEST_STALL_SEC = max(INGEST_TIMEOUT_SEC + 2, 7)
+
 def build_ingest_cmd(info: dict) -> list:
     port = int(info.get("port") or DEFAULT_RTMP_PORT)
     app_path = (info.get("app_path") or "live").strip("/") or "live"
@@ -548,6 +552,7 @@ def build_ingest_cmd(info: dict) -> list:
     ingest_url = f"rtmp://0.0.0.0:{port}/{app_path}/{stream_key}"
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "warning",
+        "-rw_timeout", str(INGEST_TIMEOUT_SEC * 1_000_000),
         "-listen", "1",
         "-i", ingest_url,
         "-c", "copy",
@@ -887,6 +892,8 @@ class RestreamHub:
 
             err_lines = []
             proc = None
+            was_live = False
+            session_started = time.monotonic()
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -918,8 +925,24 @@ class RestreamHub:
                 carry = bytearray()
                 win_bytes = 0
                 win_start = time.monotonic()
+                last_data_ts = time.monotonic()
+                session_started = time.monotonic()
 
                 while not self.stop_event.is_set():
+                    try:
+                        readable, _, _ = select.select([fd], [], [], 1.0)
+                    except (OSError, ValueError):
+                        break
+                    if not readable:
+                        if self.live and (time.monotonic() - last_data_ts) >= INGEST_STALL_SEC:
+                            msg = f"Ingest stalled for {INGEST_STALL_SEC}s; resetting listener for reconnect"
+                            err_lines.append(msg)
+                            print(f"[Restream {self.rid}] {msg}")
+                            _terminate_proc(proc, timeout=1.5)
+                            break
+                        if proc.poll() is not None:
+                            break
+                        continue
                     try:
                         data = os.read(fd, TS_READ_SIZE)
                     except OSError:
@@ -927,10 +950,12 @@ class RestreamHub:
                     if not data:
                         break
 
+                    now = time.monotonic()
+                    last_data_ts = now
                     if not self.live:
                         self.live = True
                         self.live_event.set()
-                        win_start = time.monotonic()
+                        win_start = now
                         win_bytes = 0
                         self.status = {
                             "state": "Live",
@@ -956,7 +981,6 @@ class RestreamHub:
                         del carry[:aligned_len]
                         self._broadcast(chunk)
 
-                    now = time.monotonic()
                     dt = now - win_start
                     if dt >= 1.0:
                         kbps = (win_bytes * 8.0) / dt / 1000.0
@@ -969,11 +993,16 @@ class RestreamHub:
                         win_bytes = 0
                         win_start = now
 
-                proc.wait()
+                if proc.poll() is None:
+                    proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                if proc:
+                    _terminate_proc(proc, timeout=1.0)
             except Exception as exc:
                 err_lines.append(str(exc))
                 print(f"[Restream {self.rid}] Ingest error: {exc}")
             finally:
+                was_live = self.live
                 self.live = False
                 self.live_event.clear()
                 self._broadcast(_STREAM_EOF)
@@ -982,6 +1011,12 @@ class RestreamHub:
                         self.ingest_proc = None
                 if proc:
                     _terminate_proc(proc, timeout=1.5)
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except Exception:
+                                pass
 
             if self.stop_event.is_set():
                 break
@@ -998,7 +1033,10 @@ class RestreamHub:
                 "bitrate": "",
                 "fps": "",
             }
-            time.sleep(1)
+            # Fast re-listen after normal live drop/disconnect; avoid tight spin on rapid bind failures
+            err_joined = " ".join(err_lines).lower()
+            fast_fail = (not was_live) and ((time.monotonic() - session_started) < 0.8 or "already in use" in err_joined)
+            time.sleep(1.0 if fast_fail else 0.2)
 
         with RESTREAM_LOCK:
             if RESTREAM_HUBS.get(self.rid) is self:
